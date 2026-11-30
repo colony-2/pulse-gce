@@ -1,0 +1,29 @@
+id: pulse-gce-candidate-verification
+inputs:
+  target_directory: ${{ inputs.target_directory }}
+sequence:
+- id: offline_candidate_checks
+  op: command_execution
+  const: true
+  execution_needs:
+    packages:
+      - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#go_1_26
+      - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#git
+      - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#curl
+      - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#jq
+  inputs:
+    env:
+      TARGET: '{{ context.environment.op.worktree_path }}/{{ inputs.target_directory }}'
+      OUTBOX: ${{ context.environment.op.outbox }}
+    run: |
+      cd "$TARGET" || exit 1
+      if bash scripts/verify.sh > "$OUTBOX/pulse-gce-tests.log" 2>&1; then
+        printf passed
+      else
+        printf failed
+      fi
+outputs:
+  api_version: c2.build-hook/v1
+  status: ${{ sequence.offline_candidate_checks.outputs.stdout }}
+  summary: Mocked IAM preview and apply, pinned loopback Compute, reverse TLS and guest transcript, durable admission, owned cleanup, catalog rollback, and builds. See pulse-gce-tests.log.
+  artifact_refs: ${{ jq(sequence.offline_candidate_checks.artifacts, 'with_entries(select(.key == "pulse-gce-tests.log"))') }}
