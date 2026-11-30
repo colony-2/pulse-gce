@@ -1,0 +1,1 @@
+Own the Pulse reverse-provider library and CLI for disposable Google Compute Engine Spot workers, including safe supplied-lease execution, prepared Ubuntu ARM64/AMD64 bases, and live and retained launch diagnostics. Does not own the Pulse collector, JobDB, or shared cloud infrastructure.
