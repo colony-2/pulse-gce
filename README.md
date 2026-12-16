@@ -16,7 +16,7 @@ go build -o pulse-gce ./cmd/pulse-gce
 bash scripts/verify.sh
 ```
 
-`verify.sh` also needs curl, jq, tar and sha256sum. It verifies the digest and
+`verify.sh` also needs curl, jq, ripgrep, tar and sha256sum. It verifies the digest and
 source revision of the pinned Floci image, runs the native emulator executable
 in Compute mock mode and contacts its REST API only on loopback. It neither
 needs a Docker daemon nor runs guest code in the emulator. The test adapter
@@ -31,6 +31,8 @@ repository.
 
 See the [operator setup guide](docs/operator-setup.md) for required settings,
 credential sources, and the preview-first [IAM setup script](scripts/setup-iam.sh).
+For deployments using a dedicated image project, see the [cloud mode runbook](docs/cloud-mode.md).
+Set `image-project` to opt in. The commands below describe legacy mode unless noted otherwise.
 
 Use `pulse-gce --help` and `pulse-gce <command> --help` for the command contract.
 Root settings can be supplied before or after the command. Explicit flags beat

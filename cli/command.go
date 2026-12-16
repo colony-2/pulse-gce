@@ -59,6 +59,7 @@ func command(home, working string, execute dispatch) *cobra.Command {
 		return sub
 	}
 	root.AddCommand(makeCommand("setup", "setup", cobra.NoArgs, maintenance), makeCommand("upgrade", "upgrade", cobra.NoArgs, maintenance), makeCommand("server", "server", cobra.NoArgs, nil), makeCommand("status", "status", cobra.NoArgs, []flagSpec{jsonFlag}), makeCommand("images", "images", cobra.NoArgs, []flagSpec{jsonFlag}))
+	root.AddCommand(makeCommand("clean", "clean", cobra.NoArgs, []flagSpec{option("apply", "", "bool", "false", "delete older eligible images"), option("deletion-approval", "", "path", "", "reviewed target and rehearsal sign-off JSON")}))
 	launches := makeCommand("launches", "launches", cobra.NoArgs, append([]flagSpec{jsonFlag}, listFlags...))
 	launches.AddCommand(makeCommand("show LAUNCH_ID", "show", cobra.ExactArgs(1), []flagSpec{jsonFlag}))
 	root.AddCommand(launches, makeCommand("logs [LAUNCH_ID]", "logs", cobra.MaximumNArgs(1), logFlags))
@@ -78,19 +79,21 @@ func resolve(cmd *cobra.Command, action string, args []string, defaults, chosen 
 		return err
 	}
 	values := merge(defaults, file, chosen)
-	if values["state-dir"] == "" {
+	if values["image-project"] == "" && values["state-dir"] == "" {
 		return errors.New("empty state directory")
 	}
 	fingerprintData, _ := json.Marshal(file)
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append([]byte(path+"\x00"), fingerprintData...)))
-	saved, prior, err := loadActivatedSettings(cmd.Context(), values, path)
-	if err != nil {
-		return err
+	if values["image-project"] == "" {
+		saved, prior, err := loadActivatedSettings(cmd.Context(), values, path)
+		if err != nil {
+			return err
+		}
+		if prior == fingerprint {
+			file = nil
+		}
+		values = merge(defaults, saved, file, chosen)
 	}
-	if prior == fingerprint {
-		file = nil
-	}
-	values = merge(defaults, saved, file, chosen)
 	values["config"] = path
 	values["settings-source"] = fingerprint
 	if _, ok := chosen["offset"]; ok {
@@ -132,6 +135,9 @@ func run(cmd *cobra.Command, action string, args []string, values settings) erro
 	case "setup", "upgrade":
 		return prepare(cmd, values)
 	default:
+		if values["image-project"] != "" || action == "clean" {
+			return inspectCloud(cmd, action, args, values)
+		}
 		return inspect(cmd, action, args, values)
 	}
 }

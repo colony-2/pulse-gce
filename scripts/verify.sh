@@ -2,12 +2,13 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-for tool in go git curl jq sha256sum tar; do
+for tool in go git curl jq rg sha256sum tar; do
   command -v "$tool" >/dev/null || { printf 'missing required verification tool: %s\n' "$tool" >&2; exit 1; }
 done
 unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_CONFIG GOOGLE_CLOUD_PROJECT GCLOUD_PROJECT
 export GOTOOLCHAIN=local GOWORK=off
 bash scripts/setup-iam-test.sh
+bash scripts/bootstrap-cloud-test.sh
 work=$(mktemp -d)
 emulator_pid=''
 cleanup() {

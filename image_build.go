@@ -59,12 +59,13 @@ esac
 `
 
 type NativeBuildConfig struct {
-	Scope          Scope
-	BuildAccount   string
-	Endpoint, Bind string
-	TLS            tls.Certificate
-	GuestBinaries  map[string]string
-	PerGuestLimit  time.Duration
+	Scope               Scope
+	BuildAccount        string
+	Endpoint, Bind      string
+	TLS                 tls.Certificate
+	GuestBinaries       map[string]string
+	PerGuestLimit       time.Duration
+	ImageProject, Owner string
 }
 
 type NativeBuilder struct {
@@ -119,6 +120,9 @@ func NewNativeBuilder(config NativeBuildConfig, store *Store, compute *RESTCompu
 	endpoint, err := url.Parse(config.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") || config.Bind == "" || len(config.TLS.Certificate) == 0 || !strings.Contains(config.BuildAccount, "@") || config.BuildAccount == config.Scope.GuestAccount || !resourceName.MatchString(config.Scope.Project) || !resourceName.MatchString(config.Scope.Zone) || !numericID.MatchString(config.Scope.ProjectNumber) || config.Scope.Subnet == "" || !strings.Contains(config.Scope.GuestAccount, "@") || config.PerGuestLimit <= 0 {
 		return nil, errors.New("invalid authorized preparation scope, separate build/worker accounts, or private artifact server configuration")
+	}
+	if config.ImageProject != "" && (!resourceName.MatchString(config.ImageProject) || config.ImageProject == config.Scope.Project || config.Owner == "") || config.ImageProject == "" && store == nil {
+		return nil, errors.New("invalid image publication project or missing legacy store")
 	}
 	tmp, err := os.MkdirTemp("", "pulse-gce-build-")
 	if err != nil {
@@ -263,8 +267,10 @@ func (builder *NativeBuilder) buildC2J(ctx context.Context, input BuildInput) (a
 }
 
 type restImage struct {
-	ID, Name, Architecture, Status string
-	Labels                         map[string]string
+	ID, Name, Architecture, Status                              string
+	SourceDiskID, CreationTimestamp, SelfLink, LabelFingerprint string
+	Deprecated                                                  *struct{ State string }
+	Labels                                                      map[string]string
 }
 
 func archMatches(arch, actual string) bool {
@@ -306,6 +312,9 @@ type preparationResource struct {
 }
 
 func (builder *NativeBuilder) persist(ctx context.Context, resource preparationResource) error {
+	if builder.store == nil {
+		return nil
+	}
 	raw, err := json.Marshal(resource)
 	if err != nil {
 		return err
@@ -314,6 +323,9 @@ func (builder *NativeBuilder) persist(ctx context.Context, resource preparationR
 	return err
 }
 func (builder *NativeBuilder) remove(ctx context.Context, resource preparationResource) error {
+	if builder.store == nil {
+		return nil
+	}
 	_, err := builder.store.db.ExecContext(ctx, `DELETE FROM preparation_resources WHERE key=?`, resource.Key)
 	return err
 }
@@ -425,7 +437,8 @@ func (builder *NativeBuilder) makeVM(ctx context.Context, input BuildInput, sour
 		return resource, err
 	}
 	operation, err = builder.await(ctx, resource.Scope, operation, false)
-	if numericID.MatchString(operation.TargetID) {
+	confirmed := builder.config.ImageProject == "" || operation.Done && matchesCloudOperation(operation, Attempt{Scope: resource.Scope, VM: resource.Name, RequestID: request})
+	if confirmed && numericID.MatchString(operation.TargetID) {
 		resource.InstanceID = operation.TargetID
 		if saveErr := builder.persist(ctx, resource); saveErr != nil {
 			return resource, saveErr
@@ -433,6 +446,9 @@ func (builder *NativeBuilder) makeVM(ctx context.Context, input BuildInput, sour
 	}
 	if err != nil {
 		return resource, err
+	}
+	if !confirmed {
+		return resource, errors.New("preparation create operation identity not confirmed")
 	}
 	if !numericID.MatchString(resource.InstanceID) {
 		return resource, errors.New("preparation VM identity not observed")
@@ -450,7 +466,13 @@ func (builder *NativeBuilder) cleanupVM(ctx context.Context, resource preparatio
 		return nil
 	}
 	issue := func() error {
+		if builder.store == nil {
+			return fmt.Errorf("preparation resources unresolved for %s; verify exact resources with authorized controls", resource.Name)
+		}
 		return fmt.Errorf("owned preparation resources unresolved for %s; check the private preparation journal", resource.Name)
+	}
+	if builder.config.ImageProject != "" && (!numericID.MatchString(resource.InstanceID) || !numericID.MatchString(resource.DiskID)) {
+		return issue()
 	}
 	for {
 		machine, err := builder.compute.Instance(ctx, resource.Scope, resource.Name)
@@ -459,6 +481,12 @@ func (builder *NativeBuilder) cleanupVM(ctx context.Context, resource preparatio
 		}
 		if err != nil || machine.Challenge != resource.Challenge || !numericID.MatchString(machine.ID) || resource.InstanceID != "" && resource.InstanceID != machine.ID {
 			return issue()
+		}
+		if builder.config.ImageProject != "" {
+			disk, err := builder.compute.Disk(ctx, resource.Scope, resource.Name)
+			if err != nil || disk.Challenge != resource.Challenge || disk.ID != resource.DiskID || disk.SourceImageID != resource.SourceID || machine.OtherAutoDelete || machine.BootDisk != resource.Name {
+				return issue()
+			}
 		}
 		if resource.InstanceID == "" {
 			resource.InstanceID = machine.ID
@@ -560,7 +588,7 @@ func (builder *NativeBuilder) bake(ctx context.Context, input BuildInput, binary
 }
 
 type canaryEvidence struct {
-	Arch, Digest, Release                string
+	Arch, Digest, Release, Contract      string
 	CPUMillis, MemoryBytes, ScratchBytes int64
 	Tools                                map[string]string
 }
@@ -621,11 +649,17 @@ func (builder *NativeBuilder) PrepareAndVerify(ctx context.Context, input BuildI
 	if json.Unmarshal([]byte(evidenceJSON), &evidence) != nil || evidence.Digest != binary.digest || evidence.Arch != input.Profile.Arch || evidence.Release != "26.04" || len(evidence.Tools) < 17 {
 		return ready, errors.New("candidate canary evidence did not match the locked Ubuntu build")
 	}
+	if builder.config.ImageProject != "" && evidence.Contract != imageContract {
+		return ready, errors.New("canary does not implement the cloud handoff contract")
+	}
 	ready = VerifiedImage{Profile: input.Profile, Image: image, Ubuntu: input.Ubuntu, Commit: input.Commit, Digest: binary.digest, BuildKey: input.Key, CPUMillis: evidence.CPUMillis, MemoryBytes: evidence.MemoryBytes, ScratchBytes: evidence.ScratchBytes, Tools: evidence.Tools, Capabilities: []string{}, VerifiedAt: time.Now().UTC()}
 	return ready, nil
 }
 
 func (builder *NativeBuilder) createImage(ctx context.Context, input BuildInput, build preparationResource) (ImageRef, preparationResource, error) {
+	if builder.config.ImageProject != "" {
+		return builder.createStagingImage(ctx, input, build)
+	}
 	request, challenge, err := randomFence()
 	if err != nil {
 		return ImageRef{}, preparationResource{}, err

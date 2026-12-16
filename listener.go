@@ -62,13 +62,19 @@ func (provider *Provider) subscribe(options api.ListenOptions, launches []listen
 		state := api.SourceUnavailable
 		if launch.tracked {
 			state = api.SourcePending
-			next[index] = token(provider.store.cursorScope(launch.id), launch.id, 1)
+			if provider.cloud == nil {
+				next[index] = token(provider.store.cursorScope(launch.id), launch.id, 1)
+			}
 			remaining++
 		} else {
 			finished[index] = true
 		}
 		for _, source := range listenerSources {
-			sub.result.Coverage = append(sub.result.Coverage, api.SourceStatus{LaunchID: launch.id, Source: source, State: state})
+			coverage := state
+			if provider.cloud != nil && source != api.LogSourceLaunch {
+				coverage = api.SourceUnavailable
+			}
+			sub.result.Coverage = append(sub.result.Coverage, api.SourceStatus{LaunchID: launch.id, Source: source, State: coverage})
 		}
 	}
 	go func() {
@@ -113,6 +119,9 @@ func (provider *Provider) subscribe(options api.ListenOptions, launches []listen
 				if err != nil {
 					if ctx.Err() != nil {
 						break
+					}
+					if provider.cloud != nil && errors.Is(err, api.ErrLaunchLogNotFound) {
+						continue
 					}
 					state := api.SourceInterrupted
 					reason := api.ListenerSourceError

@@ -31,11 +31,14 @@ func prepare(cmd *cobra.Command, values settings) error {
 	if err != nil {
 		return err
 	}
-	store, err := gce.OpenStore(values["state-dir"], storeOptions(values, false))
-	if err != nil {
-		return err
+	var store *gce.Store
+	if values["image-project"] == "" {
+		store, err = gce.OpenStore(values["state-dir"], storeOptions(values, false))
+		if err != nil {
+			return err
+		}
+		defer store.Close()
 	}
-	defer store.Close()
 	endpoint, bind := values["prepare-endpoint"], values["prepare-bind"]
 	if endpoint == "" {
 		endpoint = values["guest-endpoint"]
@@ -43,11 +46,15 @@ func prepare(cmd *cobra.Command, values settings) error {
 	if bind == "" {
 		bind = values["guest-bind"]
 	}
-	builder, err := gce.NewNativeBuilder(gce.NativeBuildConfig{Scope: scope(values), BuildAccount: values["build-account"], Endpoint: endpoint, Bind: bind, TLS: keypair, GuestBinaries: map[string]string{"arm64": values["guest-arm64"], "amd64": values["guest-amd64"]}, PerGuestLimit: values.duration("bootstrap-timeout")}, store, compute)
+	builder, err := gce.NewNativeBuilder(gce.NativeBuildConfig{Scope: scope(values), BuildAccount: values["build-account"], Endpoint: endpoint, Bind: bind, TLS: keypair, GuestBinaries: map[string]string{"arm64": values["guest-arm64"], "amd64": values["guest-amd64"]}, PerGuestLimit: values.duration("bootstrap-timeout"), ImageProject: values["image-project"], Owner: values["owner"]}, store, compute)
 	if err != nil {
 		return err
 	}
 	defer builder.Close()
+	if values["image-project"] != "" {
+		published, err := builder.PublishCloud(ctx, gce.GitResolver{}, values["c2j-version"])
+		return errors.Join(printRows(cmd, "images", published), err)
+	}
 	return executePreparation(ctx, cmd, store, builder, values)
 }
 

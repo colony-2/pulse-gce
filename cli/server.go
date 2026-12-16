@@ -107,12 +107,18 @@ func serve(cmd *cobra.Command, values settings) error {
 	if err != nil {
 		return err
 	}
-	store, err := gce.OpenStore(values["state-dir"], storeOptions(values, false))
-	if err != nil {
-		return err
+	config := gce.Config{Owner: values["owner"], Scope: scope(values), Capacity: capacity, GuestEndpoint: values["guest-endpoint"], Poll: values.duration("poll-interval")}
+	var store *gce.Store
+	if values["image-project"] != "" {
+		config.Cloud = &gce.CloudConfig{ImageProject: values["image-project"], SerialView: values["serial-view"], PreemptionView: values["preemption-view"]}
+	} else {
+		store, err = gce.OpenStore(values["state-dir"], storeOptions(values, false))
+		if err != nil {
+			return err
+		}
+		defer store.Close()
 	}
-	defer store.Close()
-	provider, err := gce.New(gce.Config{Owner: values["owner"], Scope: scope(values), Capacity: capacity, GuestEndpoint: values["guest-endpoint"], Poll: values.duration("poll-interval")}, store, compute)
+	provider, err := gce.New(config, store, compute)
 	if err != nil {
 		return err
 	}
@@ -128,6 +134,9 @@ func serve(cmd *cobra.Command, values settings) error {
 	reconciled := make(chan struct{})
 	go func() {
 		defer close(reconciled)
+		if config.Cloud != nil {
+			return
+		}
 		ticker := time.NewTicker(values.duration("poll-interval"))
 		defer ticker.Stop()
 		for {

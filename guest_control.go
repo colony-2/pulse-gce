@@ -89,10 +89,19 @@ func (provider *Provider) GuestHandler(verifier IdentityVerifier) http.Handler {
 	mux.HandleFunc("POST /v1/ingest/{id}/{challenge}", func(writer http.ResponseWriter, request *http.Request) {
 		provider.serveGuest(writer, request, verifier, "ingest")
 	})
+	if provider.cloud != nil {
+		mux.HandleFunc("POST /v1/receipt/{id}/{challenge}", func(writer http.ResponseWriter, request *http.Request) {
+			provider.serveCloudGuest(writer, request, verifier, "receipt")
+		})
+	}
 	return mux
 }
 
 func (provider *Provider) serveGuest(writer http.ResponseWriter, request *http.Request, verifier IdentityVerifier, purpose string) {
+	if provider.cloud != nil {
+		provider.serveCloudGuest(writer, request, verifier, purpose)
+		return
+	}
 	writer.Header().Set("Cache-Control", "no-store")
 	ctx := request.Context()
 	id := request.PathValue("id")
@@ -171,6 +180,102 @@ func (provider *Provider) serveGuest(writer http.ResponseWriter, request *http.R
 		return
 	}
 	writer.WriteHeader(http.StatusNoContent)
+}
+
+func (provider *Provider) serveCloudGuest(writer http.ResponseWriter, request *http.Request, verifier IdentityVerifier, purpose string) {
+	writer.Header().Set("Cache-Control", "no-store")
+	id, challenge := request.PathValue("id"), request.PathValue("challenge")
+	if !launchIDPattern.MatchString(id) || !noncePattern.MatchString(challenge) || !oneOf(purpose, "lease", "receipt") {
+		writer.WriteHeader(http.StatusForbidden)
+		return
+	}
+	value, ok := provider.cloud.mailboxes.Load(challenge)
+	if !ok {
+		writer.WriteHeader(http.StatusGone)
+		return
+	}
+	box := value.(*mailbox)
+	submission := box.submission
+	deadline, _ := submission.ctx.Deadline()
+	ctx, cancel := context.WithDeadline(request.Context(), deadline)
+	defer cancel()
+	defer context.AfterFunc(submission.ctx, cancel)()
+	submission.mu.Lock()
+	if !submission.active() || submission.box != box {
+		submission.mu.Unlock()
+		writer.WriteHeader(http.StatusGone)
+		return
+	}
+	attempt, ready := box.attempt, box.ready
+	submission.mu.Unlock()
+	bearer, found := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
+	if id != launchKey(attempt.Scope, attempt.Owner, attempt.LaunchID) || !found || bearer == "" || len(bearer) > 16384 {
+		writer.WriteHeader(http.StatusForbidden)
+		return
+	}
+	identity, err := verifier.Verify(ctx, bearer, guestAudience(provider.cfg.GuestEndpoint, id, challenge, purpose))
+	if err != nil || !matchesIdentity(identity, attempt, identity.InstanceID) {
+		writer.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if !ready {
+		writer.WriteHeader(http.StatusConflict)
+		return
+	}
+	if !matchesIdentity(identity, attempt, attempt.InstanceID) {
+		writer.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if purpose == "receipt" {
+		submission.mu.Lock()
+		if !submission.active() || submission.box != box || !box.delivered || requestContextErr(ctx) != nil {
+			submission.mu.Unlock()
+			writer.WriteHeader(http.StatusGone)
+			return
+		}
+		select {
+		case <-box.receipt:
+		default:
+			submission.setResult(api.Accepted, "")
+			close(box.receipt)
+		}
+		submission.mu.Unlock()
+		writer.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if requestContextErr(ctx) != nil {
+		writer.WriteHeader(http.StatusGone)
+		return
+	}
+	machine, machineErr := provider.compute.Instance(ctx, attempt.Scope, attempt.VM)
+	if machineErr != nil || !ownsMachine(attempt, machine) || requestContextErr(ctx) != nil {
+		writer.WriteHeader(http.StatusConflict)
+		return
+	}
+	disk, diskErr := provider.compute.Disk(ctx, attempt.Scope, attempt.VM)
+	if requestContextErr(ctx) != nil {
+		writer.WriteHeader(http.StatusGone)
+		return
+	}
+	if diskErr != nil || !verifiedBoot(attempt, machine, disk) {
+		writer.WriteHeader(http.StatusConflict)
+		return
+	}
+	_ = http.NewResponseController(writer).SetWriteDeadline(attempt.ReadyBy)
+	submission.mu.Lock()
+	if !submission.active() || submission.box != box || submission.lease == "" || requestContextErr(ctx) != nil {
+		submission.mu.Unlock()
+		writer.WriteHeader(http.StatusGone)
+		return
+	}
+	image := attempt.Image
+	lease := leaseEnvelope{submission.lease, attempt.Job, api.Allocation{Base: image.Base, CPUMillis: image.CPUMillis, MemoryBytes: image.MemoryBytes, ScratchBytes: image.ScratchBytes, Capabilities: image.Capabilities}}
+	submission.lease = ""
+	box.delivered = true
+	submission.mu.Unlock()
+	writer.Header().Set("Content-Type", "application/json")
+	writer.Header().Set("Pulse-Launch-Key", id)
+	_ = json.NewEncoder(writer).Encode(lease)
 }
 
 func (provider *Provider) redeem(ctx context.Context, attempt Attempt, identity GuestIdentity, machine Machine, disk Disk) (leaseEnvelope, error) {

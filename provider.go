@@ -28,14 +28,16 @@ type Scope struct {
 }
 
 type InstanceSpec struct {
-	Attempt  Attempt
-	Endpoint string
-	MaxRun   time.Duration
+	Attempt     Attempt
+	Endpoint    string
+	MaxRun      time.Duration
+	Correlation string
 }
 
 type Operation struct {
-	Name, TargetID          string
-	Done, Failed, Exhausted bool
+	Name, TargetID                                     string
+	TargetLink, Zone, ClientOperationID, SourceMissing string
+	Done, Failed, Exhausted                            bool
 }
 
 type Machine struct {
@@ -65,6 +67,7 @@ type Config struct {
 	Capacity                                          int
 	GuestEndpoint                                     string
 	ProvisionLimit, CleanupLimit, MaxRun, Drain, Poll time.Duration
+	Cloud                                             *CloudConfig
 }
 
 type Provider struct {
@@ -76,13 +79,14 @@ type Provider struct {
 	pending   map[string]api.Lease
 	cleanup   sync.Mutex
 	inflight  map[string]struct{}
+	cloud     *cloudRuntime
 }
 
 var _ api.ProviderWithLaunchLogs = (*Provider)(nil)
 
 func New(config Config, store *Store, compute Compute) (*Provider, error) {
 	endpoint, err := url.Parse(config.GuestEndpoint)
-	if config.Owner == "" || !resourceName.MatchString(config.Scope.Project) || !resourceName.MatchString(config.Scope.Zone) || config.Scope.Subnet == "" || !numericID.MatchString(config.Scope.ProjectNumber) || !strings.Contains(config.Scope.GuestAccount, "@") || config.Capacity < 0 || err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") || store == nil || compute == nil {
+	if config.Owner == "" || !resourceName.MatchString(config.Scope.Project) || !resourceName.MatchString(config.Scope.Zone) || config.Scope.Subnet == "" || !numericID.MatchString(config.Scope.ProjectNumber) || !strings.Contains(config.Scope.GuestAccount, "@") || config.Capacity < 0 || err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") || compute == nil {
 		return nil, errors.New("owner, project, project number, zone, subnet, guest account, private HTTPS endpoint and valid capacity are required")
 	}
 	config.GuestEndpoint = strings.TrimSuffix(config.GuestEndpoint, "/")
@@ -100,6 +104,12 @@ func New(config Config, store *Store, compute Compute) (*Provider, error) {
 	if config.MaxRun < 30*time.Second || config.MaxRun > 24*time.Hour {
 		return nil, errors.New("GCE safety timer must be between 30 seconds and 24 hours")
 	}
+	if config.Cloud != nil {
+		return newCloudProvider(config, compute)
+	}
+	if store == nil {
+		return nil, errors.New("legacy serving requires a store")
+	}
 	unlock, err := store.lock("runtime.lock")
 	if err != nil {
 		return nil, err
@@ -113,8 +123,15 @@ func New(config Config, store *Store, compute Compute) (*Provider, error) {
 	return &Provider{cfg: config, store: store, compute: compute, unlock: unlock, pending: make(map[string]api.Lease), inflight: make(map[string]struct{})}, nil
 }
 
-func (provider *Provider) Close() { provider.unlock() }
+func (provider *Provider) Close() {
+	if provider.unlock != nil {
+		provider.unlock()
+	}
+}
 func (provider *Provider) GetCapabilities(ctx context.Context) (api.Capabilities, error) {
+	if provider.cloud != nil {
+		return provider.cloudCapabilities(ctx)
+	}
 	catalog, err := provider.store.Catalog(ctx)
 	if err != nil {
 		return api.Capabilities{}, err
@@ -218,6 +235,9 @@ func (provider *Provider) Submit(ctx context.Context, launches []api.Launch, opt
 		}
 		seen[launch.LaunchID] = true
 	}
+	if provider.cloud != nil {
+		return provider.cloudBatch(ctx, launches, options)
+	}
 	results := make([]api.Submission, 0, len(launches))
 	observed := make([]listenerLaunch, 0, len(launches))
 	for _, launch := range launches {
@@ -288,7 +308,7 @@ func (provider *Provider) submit(ctx context.Context, launch api.Launch) (api.Su
 	if provision.Err() != nil {
 		return result(api.Unknown, "provisioning deadline or RPC ended before insert"), true
 	}
-	operation, err := provider.compute.Insert(provision, InstanceSpec{attempt, provider.cfg.GuestEndpoint, provider.cfg.MaxRun})
+	operation, err := provider.compute.Insert(provision, InstanceSpec{Attempt: attempt, Endpoint: provider.cfg.GuestEndpoint, MaxRun: provider.cfg.MaxRun})
 	if err != nil {
 		return result(api.Unknown, "insert result uncertain; reconciling without retry"), true
 	}
@@ -386,6 +406,9 @@ func (provider *Provider) forget(id string) {
 }
 
 func (provider *Provider) GetLaunchLog(ctx context.Context, request api.LaunchLogRequest) (api.LaunchLogResponse, error) {
+	if provider.cloud != nil {
+		return provider.cloud.inspector.GetLaunchLog(ctx, request)
+	}
 	result, _, _, err := provider.store.LogPage(ctx, request)
 	return result, err
 }
@@ -393,6 +416,9 @@ func (provider *Provider) GetLaunchLog(ctx context.Context, request api.LaunchLo
 func (provider *Provider) List(ctx context.Context, request api.ListRequest) (api.ListResponse, error) {
 	if request.PageSize < 0 || request.PageSize > 100 || len(request.PageToken) > 16384 || request.LaunchID != "" && !launchIDPattern.MatchString(request.LaunchID) {
 		return api.ListResponse{}, errors.New("invalid list request")
+	}
+	if provider.cloud != nil {
+		return provider.cloud.inspector.List(ctx, request)
 	}
 	attempts, err := provider.store.Attempts(ctx, true)
 	if err != nil {
@@ -463,6 +489,9 @@ func verifiedBoot(attempt Attempt, machine Machine, disk Disk) bool {
 }
 
 func (provider *Provider) Reconcile(ctx context.Context) error {
+	if provider.cloud != nil {
+		return nil
+	}
 	provider.cleanup.Lock()
 	defer provider.cleanup.Unlock()
 	if err := provider.store.Sweep(ctx); err != nil {

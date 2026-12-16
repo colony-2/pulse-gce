@@ -125,10 +125,11 @@ The helper creates four service accounts and three custom roles:
 | Both callers | `compute.subnetworks.use` on only the selected subnet; no external IP permission. Runtime can attach only the worker account; preparation can attach the builder account for bake and the worker account for canaries. `roles/iam.serviceAccountUser` is bound on those specific service accounts, not the project |
 | Worker and build VM accounts | No project roles, no key creation; used as the distinct attached identities |
 
-Project-wide permissions above are needed for the dynamic lifecycle in this
-layout; the application checks resource ownership separately. Project-level
-log reads are not restricted by IAM to the provider's query filter, so prefer
-a dedicated project. The helper creates no key, credential file, secret, or
+These are the grants made by the legacy same-project helper, not a minimum set
+for GCE. [Cloud-backed mode](cloud-mode.md) scopes existing-resource actions,
+separates images, and grants access to specific log views. In legacy mode,
+the application checks resource ownership, but the project-level log grant is
+not restricted to its query filter. The helper creates no key, credential file, secret, or
 human/CI impersonation grant. An authorized operator must separately attach
 the caller identities to their hosts or configure access through their chosen
 ADC flow. Use the printed service account emails and subnet path as references,

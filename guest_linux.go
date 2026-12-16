@@ -37,6 +37,7 @@ const CaptureBudget = 256
 type guest struct {
 	metadata, endpoint  *http.Client
 	base, id, challenge string
+	serialKey           string
 }
 
 func RunGuest(ctx context.Context) error {
@@ -126,10 +127,23 @@ func (control *guest) acquire(ctx context.Context) (leaseEnvelope, error) {
 		switch response.StatusCode {
 		case http.StatusOK:
 			var lease leaseEnvelope
+			key := response.Header.Get("Pulse-Launch-Key")
 			err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&lease)
 			_ = response.Body.Close()
 			if err != nil || len(lease.Lease) == 0 || len(lease.Lease) > 1<<20 {
 				return leaseEnvelope{}, errors.New("invalid supplied lease response")
+			}
+			if key != "" {
+				if !launchKeyPattern.MatchString(key) || key != control.id {
+					return leaseEnvelope{}, errors.New("invalid cloud launch key")
+				}
+				control.serialKey = key
+				receipt, stop := context.WithTimeout(ctx, 3*time.Second)
+				ack, _ := control.call(receipt, "receipt", nil)
+				if ack != nil {
+					_ = ack.Body.Close()
+				}
+				stop()
 			}
 			return lease, nil
 		case http.StatusConflict:
@@ -359,6 +373,9 @@ func finishCapture(sent <-chan error) error {
 }
 
 func (control *guest) send(ctx context.Context, queue <-chan GuestRecord) error {
+	if control.serialKey != "" {
+		return control.sendSerial(ctx, queue)
+	}
 	sequence := uint64(0)
 	for {
 		select {
@@ -389,6 +406,33 @@ func (control *guest) send(ctx context.Context, queue <-chan GuestRecord) error 
 				if !wait(ctx, time.Second) {
 					return ctx.Err()
 				}
+			}
+		}
+	}
+}
+
+func (control *guest) sendSerial(ctx context.Context, queue <-chan GuestRecord) error {
+	serial, err := openGuestSerial()
+	if err != nil {
+		return errors.New("cannot open guest serial diagnostics")
+	}
+	defer serial.Close()
+	if _, err := fmt.Fprintf(serial, "PULSE_GCE_V1 %s handoff\n", control.serialKey); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case record, ok := <-queue:
+			if !ok {
+				return nil
+			}
+			if !oneOf(record.Kind, "start", "failed", "exit", "gap") {
+				continue
+			}
+			if _, err := fmt.Fprintf(serial, "PULSE_GCE_V1 %s %s\n", control.serialKey, record.Kind); err != nil {
+				return err
 			}
 		}
 	}
@@ -525,12 +569,8 @@ func RunCanary(ctx context.Context) error {
 	if err := syscall.Statfs(WorkerHome, &disk); err != nil {
 		return err
 	}
-	evidence := canaryEvidence{Arch: runtime.GOARCH, Digest: hex.EncodeToString(hasher.Sum(nil)), Release: "26.04", CPUMillis: int64(runtime.NumCPU())*1000 - 200, MemoryBytes: memory*1024 - (512 << 20), ScratchBytes: int64(disk.Bavail)*disk.Bsize - (1 << 30), Tools: tools}
-	device := "/dev/ttyS0"
-	if info, err := os.Stat("/dev/ttyAMA0"); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-		device = "/dev/ttyAMA0"
-	}
-	serial, err := os.OpenFile(device, os.O_WRONLY, 0)
+	evidence := canaryEvidence{Arch: runtime.GOARCH, Digest: hex.EncodeToString(hasher.Sum(nil)), Release: "26.04", Contract: imageContract, CPUMillis: int64(runtime.NumCPU())*1000 - 200, MemoryBytes: memory*1024 - (512 << 20), ScratchBytes: int64(disk.Bavail)*disk.Bsize - (1 << 30), Tools: tools}
+	serial, err := openGuestSerial()
 	if err != nil {
 		return err
 	}
@@ -541,6 +581,14 @@ func RunCanary(ctx context.Context) error {
 	}
 	_, err = fmt.Fprintf(serial, "%s %s %s\n", readinessPrefix, challenge, payload)
 	return err
+}
+
+func openGuestSerial() (*os.File, error) {
+	device := "/dev/ttyS0"
+	if info, err := os.Stat("/dev/ttyAMA0"); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		device = "/dev/ttyAMA0"
+	}
+	return os.OpenFile(device, os.O_WRONLY, 0)
 }
 
 func (control *guest) authenticateCanary(ctx context.Context, audience string) error {

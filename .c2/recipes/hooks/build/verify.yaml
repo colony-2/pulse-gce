@@ -11,6 +11,7 @@ sequence:
       - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#git
       - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#curl
       - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#jq
+      - nix:github:NixOS/nixpkgs/39ad350a0602fa0a58a544344e3e9187526ea45c#ripgrep
   inputs:
     env:
       TARGET: '{{ context.environment.op.worktree_path }}/{{ inputs.target_directory }}'
@@ -25,5 +26,5 @@ sequence:
 outputs:
   api_version: c2.build-hook/v1
   status: ${{ sequence.offline_candidate_checks.outputs.stdout }}
-  summary: Mocked IAM preview and apply, pinned loopback Compute, reverse TLS and guest transcript, durable admission, owned cleanup, catalog rollback, and builds. See pulse-gce-tests.log.
+  summary: Mocked IAM and rerunnable bootstrap, pinned loopback Compute, reverse TLS deadline and guest handoff, cloud image/inspection safety, legacy regression checks, and builds. See pulse-gce-tests.log.
   artifact_refs: ${{ jq(sequence.offline_candidate_checks.artifacts, 'with_entries(select(.key == "pulse-gce-tests.log"))') }}
