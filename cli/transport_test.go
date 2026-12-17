@@ -97,7 +97,7 @@ func TestLoopbackBaseline3TLSAndLegacyReconnect(test *testing.T) {
 			}
 			address := initial.Addr().String()
 			_ = initial.Close()
-			args := []string{"server", "-o", "test-owner", "--outbound", address, "--ca", paths["ca"], "--server-name", "collector.example.test", "--reconnect-attempts=1", "--reconnect-reset-after=0", "--startup-timeout=250ms", "--reconnect-initial-delay=5ms", "--reconnect-max-delay=10ms", "--reverse-auth=" + auth}
+			args := []string{"server", "--image-project=image-test", "-o", "test-owner", "--outbound", address, "--ca", paths["ca"], "--server-name", "collector.example.test", "--reconnect-attempts=1", "--reconnect-reset-after=0", "--startup-timeout=250ms", "--reconnect-initial-delay=5ms", "--reconnect-max-delay=10ms", "--reverse-auth=" + auth}
 			server := plugin.CollectorOptions{TLSConfig: tlsServer}
 			if auth == "mtls" {
 				args = append(args, "--cert", paths["cert"], "--key", paths["key"])

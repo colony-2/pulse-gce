@@ -34,6 +34,15 @@ const guestBin = "/opt/pulse-gce/bin"
 const metadataRoot = "http://169.254.169.254/computeMetadata/v1/"
 const CaptureBudget = 256
 
+type GuestRecord struct {
+	Timestamp    time.Time
+	Kind         string
+	Data         []byte
+	ExitCode     *int
+	Signal       int
+	DroppedBytes int64
+}
+
 type guest struct {
 	metadata, endpoint  *http.Client
 	base, id, challenge string
@@ -133,18 +142,16 @@ func (control *guest) acquire(ctx context.Context) (leaseEnvelope, error) {
 			if err != nil || len(lease.Lease) == 0 || len(lease.Lease) > 1<<20 {
 				return leaseEnvelope{}, errors.New("invalid supplied lease response")
 			}
-			if key != "" {
-				if !launchKeyPattern.MatchString(key) || key != control.id {
-					return leaseEnvelope{}, errors.New("invalid cloud launch key")
-				}
-				control.serialKey = key
-				receipt, stop := context.WithTimeout(ctx, 3*time.Second)
-				ack, _ := control.call(receipt, "receipt", nil)
-				if ack != nil {
-					_ = ack.Body.Close()
-				}
-				stop()
+			if !launchKeyPattern.MatchString(key) || key != control.id {
+				return leaseEnvelope{}, errors.New("invalid cloud launch key")
 			}
+			control.serialKey = key
+			receipt, stop := context.WithTimeout(ctx, 3*time.Second)
+			ack, _ := control.call(receipt, "receipt", nil)
+			if ack != nil {
+				_ = ack.Body.Close()
+			}
+			stop()
 			return lease, nil
 		case http.StatusConflict:
 			_ = response.Body.Close()
@@ -248,7 +255,7 @@ func (control *guest) executeLease(ctx context.Context, lease leaseEnvelope, com
 	capture, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	sent := make(chan error, 1)
-	go func() { sent <- control.send(capture, output.queue) }()
+	go func() { sent <- control.sendSerial(capture, output.queue) }()
 	seconds := 8 * time.Minute
 	if raw, err := control.attribute(ctx, "pulse-watchdog-seconds"); err == nil {
 		parsed, err := strconv.Atoi(raw)
@@ -372,45 +379,6 @@ func finishCapture(sent <-chan error) error {
 	}
 }
 
-func (control *guest) send(ctx context.Context, queue <-chan GuestRecord) error {
-	if control.serialKey != "" {
-		return control.sendSerial(ctx, queue)
-	}
-	sequence := uint64(0)
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case record, open := <-queue:
-			if !open {
-				return nil
-			}
-			sequence++
-			record.Sequence = sequence
-			data, err := json.Marshal(record)
-			if err != nil {
-				return err
-			}
-			for {
-				response, err := control.call(ctx, "ingest", data)
-				if err == nil {
-					code := response.StatusCode
-					_ = response.Body.Close()
-					if code == http.StatusNoContent {
-						break
-					}
-					if code >= 400 && code < 500 {
-						return errors.New("guest transcript ingest declined")
-					}
-				}
-				if !wait(ctx, time.Second) {
-					return ctx.Err()
-				}
-			}
-		}
-	}
-}
-
 func (control *guest) sendSerial(ctx context.Context, queue <-chan GuestRecord) error {
 	serial, err := openGuestSerial()
 	if err != nil {
@@ -438,8 +406,8 @@ func (control *guest) sendSerial(ctx context.Context, queue <-chan GuestRecord) 
 	}
 }
 
-func guestSmoke(ctx context.Context, target *url.URL, addresses []net.IPAddr) (map[string]string, error) {
-	if err := isolateAddresses(ctx, addresses); err != nil {
+func guestSmoke(ctx context.Context) (map[string]string, error) {
+	if err := isolateAddresses(ctx, nil); err != nil {
 		return nil, err
 	}
 	tools := map[string]string{}
@@ -458,21 +426,6 @@ func guestSmoke(ctx context.Context, target *url.URL, addresses []net.IPAddr) (m
 	if err := approved.Run(); err == nil {
 		return nil, errors.New("unprivileged worker can read metadata")
 	}
-	port := target.Port()
-	if port == "" {
-		port = "443"
-	}
-	for _, address := range addresses {
-		ip := address.IP.String()
-		if address.IP.To4() == nil {
-			ip = "[" + ip + "]"
-		}
-		resolve := target.Hostname() + ":" + port + ":" + ip
-		blocked := workerCommand(ctx, "curl", "-sS", "--max-time", "2", "--resolve", resolve, target.String()+"/")
-		if err := blocked.Run(); err == nil {
-			return nil, errors.New("unprivileged worker can reach guest control")
-		}
-	}
 	return tools, nil
 }
 
@@ -490,8 +443,8 @@ func workerCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 }
 
 func RunCanary(ctx context.Context) error {
-	control := &guest{metadata: privateHTTP(), endpoint: privateHTTP()}
-	endpoint, err := control.attribute(ctx, "pulse-endpoint")
+	control := &guest{metadata: privateHTTP()}
+	callerKey, err := control.attribute(ctx, "pulse-prepare-key")
 	if err != nil {
 		return err
 	}
@@ -499,33 +452,26 @@ func RunCanary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || !digestPattern.MatchString(challenge+challenge) {
+	if len(callerKey) != 43 || !digestPattern.MatchString(challenge+challenge) {
 		return errors.New("invalid canary identity inputs")
 	}
-	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, parsed.Hostname())
-	if err != nil || len(addresses) == 0 {
-		return errors.New("cannot resolve canary endpoint")
-	}
-	if err := control.restrictCanaryNetwork(ctx, parsed.Hostname(), addresses); err != nil {
-		return err
-	}
-	tools, err := guestSmoke(ctx, parsed, addresses)
+	tools, err := guestSmoke(ctx)
 	if err != nil {
 		return err
 	}
-	audience := endpoint + "/prepare-canary/" + challenge
-	if err := control.authenticateCanary(ctx, audience); err != nil {
-		return err
-	}
-	file, err := os.Open(guestBin + "/c2j")
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return err
+	digests := make(map[string]string)
+	for _, name := range []string{"c2j", "guest"} {
+		file, err := os.Open(guestBin + "/" + name)
+		if err != nil {
+			return err
+		}
+		hasher := sha256.New()
+		_, err = io.Copy(hasher, file)
+		_ = file.Close()
+		if err != nil {
+			return err
+		}
+		digests[name] = hex.EncodeToString(hasher.Sum(nil))
 	}
 	native := workerCommand(ctx, "nix", "store", "ping", "--store", "daemon")
 	if err := native.Run(); err != nil {
@@ -569,17 +515,31 @@ func RunCanary(ctx context.Context) error {
 	if err := syscall.Statfs(WorkerHome, &disk); err != nil {
 		return err
 	}
-	evidence := canaryEvidence{Arch: runtime.GOARCH, Digest: hex.EncodeToString(hasher.Sum(nil)), Release: "26.04", Contract: imageContract, CPUMillis: int64(runtime.NumCPU())*1000 - 200, MemoryBytes: memory*1024 - (512 << 20), ScratchBytes: int64(disk.Bavail)*disk.Bsize - (1 << 30), Tools: tools}
+	evidence := canaryEvidence{Arch: runtime.GOARCH, Digest: digests["c2j"], GuestDigest: digests["guest"], Release: "26.04", Contract: imageContract, CPUMillis: int64(runtime.NumCPU())*1000 - 200, MemoryBytes: memory*1024 - (512 << 20), ScratchBytes: int64(disk.Bavail)*disk.Bsize - (1 << 30), Tools: tools}
+	report, err := json.Marshal(evidence)
+	if err != nil {
+		return err
+	}
+	token, err := control.metadataText(ctx, "instance/service-accounts/default/identity?"+url.Values{"audience": {canaryAudience(challenge, report)}, "format": {"full"}}.Encode(), 16384)
+	if err != nil || token == "" {
+		return errors.New("canary could not obtain full Google identity")
+	}
+	key, err := prepareKey()
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(sealedCanary{Report: report, Token: token})
+	record, err := sealPreparation(key, callerKey, "canary:"+challenge, payload)
+	clear(payload)
+	if err != nil || len(record) > maxPrepareRecord {
+		return errors.New("cannot seal canary report")
+	}
 	serial, err := openGuestSerial()
 	if err != nil {
 		return err
 	}
 	defer serial.Close()
-	payload, err := json.Marshal(evidence)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(serial, "%s %s %s\n", readinessPrefix, challenge, payload)
+	_, err = fmt.Fprintf(serial, "%s %s %s %s\n", readinessPrefix, challenge, preparePublic(key), record)
 	return err
 }
 
@@ -589,91 +549,6 @@ func openGuestSerial() (*os.File, error) {
 		device = "/dev/ttyAMA0"
 	}
 	return os.OpenFile(device, os.O_WRONLY, 0)
-}
-
-func (control *guest) authenticateCanary(ctx context.Context, audience string) error {
-	for {
-		token, err := control.metadataText(ctx, "instance/service-accounts/default/identity?"+url.Values{"audience": {audience}, "format": {"full"}}.Encode(), 16384)
-		if err != nil || token == "" {
-			return errors.New("canary could not obtain full Google identity")
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, audience, nil)
-		if err != nil {
-			return err
-		}
-		request.Header.Set("Authorization", "Bearer "+token)
-		response, err := control.endpoint.Do(request)
-		if err != nil {
-			return errors.New("canary could not reach its private TLS endpoint")
-		}
-		_ = response.Body.Close()
-		if response.StatusCode == http.StatusNoContent {
-			return nil
-		}
-		if response.StatusCode != http.StatusConflict {
-			return errors.New("canary identity not verified")
-		}
-		if !wait(ctx, time.Second) {
-			return ctx.Err()
-		}
-	}
-}
-
-func (control *guest) restrictCanaryNetwork(ctx context.Context, hostname string, addresses []net.IPAddr) error {
-	transport := control.endpoint.Transport.(*http.Transport)
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil || host != hostname {
-			return nil, errors.New("canary endpoint outside allowlist")
-		}
-		dialer := &net.Dialer{Timeout: 2 * time.Second}
-		var last error
-		for _, candidate := range addresses {
-			connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
-			if err == nil {
-				return connection, nil
-			}
-			last = err
-		}
-		return nil, last
-	}
-	for _, family := range []struct {
-		tool, metadata string
-		ipv4           bool
-	}{{"iptables", "169.254.169.254", true}, {"ip6tables", "fd20:ce::254", false}} {
-		run := func(args ...string) error {
-			command := exec.CommandContext(ctx, "/opt/pulse-gce/tools/bin/"+family.tool, append([]string{"-w", "5"}, args...)...)
-			if err := command.Run(); err != nil {
-				return errors.New("cannot enforce canary-only egress")
-			}
-			return nil
-		}
-		chain := "PULSE_CANARY"
-		if err := run("-N", chain); err != nil {
-			return err
-		}
-		if err := run("-A", chain, "-o", "lo", "-j", "RETURN"); err != nil {
-			return err
-		}
-		if err := run("-A", chain, "-m", "owner", "--uid-owner", "0", "-d", family.metadata, "-j", "RETURN"); err != nil {
-			return err
-		}
-		for _, address := range addresses {
-			if (address.IP.To4() != nil) != family.ipv4 {
-				continue
-			}
-			if err := run("-A", chain, "-m", "owner", "--uid-owner", "0", "-d", address.IP.String(), "-j", "RETURN"); err != nil {
-				return err
-			}
-		}
-		if err := run("-A", chain, "-j", "REJECT"); err != nil {
-			return err
-		}
-		if err := run("-I", "OUTPUT", "1", "-j", chain); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func c2jBytes(bytes int64) string {

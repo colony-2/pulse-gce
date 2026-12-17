@@ -2,12 +2,11 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-for tool in go git curl jq rg sha256sum tar; do
+for tool in go git curl jq rg sha256sum tar flock; do
   command -v "$tool" >/dev/null || { printf 'missing required verification tool: %s\n' "$tool" >&2; exit 1; }
 done
 unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_CONFIG GOOGLE_CLOUD_PROJECT GCLOUD_PROJECT
 export GOTOOLCHAIN=local GOWORK=off
-bash scripts/setup-iam-test.sh
 bash scripts/bootstrap-cloud-test.sh
 work=$(mktemp -d)
 emulator_pid=''
@@ -71,11 +70,18 @@ done
 jq -e '.cloud == "gcp" and .status == "UP"' "$work/health" >/dev/null
 PULSE_GCE_FLOCI_ENDPOINT="$endpoint/compute/v1" go test -count=1 -v ./...
 go vet ./...
-go build -o "$work/pulse-gce" ./cmd/pulse-gce
-HOME="$work" "$work/pulse-gce" --version
-HOME="$work" "$work/pulse-gce" images --json
-for arch in arm64 amd64; do
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "$work/pulse-gce-guest-$arch" ./cmd/pulse-gce-guest
+for package_arch in arm64 amd64; do
+  bundle=$(bash scripts/package-linux.sh 0.1.0 "$package_arch" "$work")
+  (cd "$work"; sha256sum --check "${bundle##*/}.sha256")
+  entries=$(tar -tzf "$bundle")
+  for path in bin/pulse-gce libexec/pulse-gce/pulse-gce-guest-arm64 libexec/pulse-gce/pulse-gce-guest-amd64; do
+    rg -Fqx "pulse-gce-0.1.0-linux-$package_arch/$path" <<<"$entries"
+  done
 done
-printf 'Built CLI and both Linux guest supervisors.\n'
+tar -xzf "$work/pulse-gce-0.1.0-linux-$arch.tar.gz" -C "$work"
+cli="$work/pulse-gce-0.1.0-linux-$arch/bin/pulse-gce"
+HOME="$work" "$cli" --version
+if HOME="$work" "$cli" images --json > "$work/missing-image-project" 2>&1; then exit 1; fi
+rg -q 'dedicated --image-project' "$work/missing-image-project"
+printf 'Built and verified both Linux bundles and the cloud-only command contract.\n'
 passed=yes

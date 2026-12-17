@@ -2,88 +2,100 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 
 	gce "github.com/colony-2/pulse-gce"
 	"github.com/spf13/cobra"
 )
 
-func prepare(cmd *cobra.Command, values settings) error {
-	if !values.boolean("authorize-image-preparation") {
-		return errors.New("setup and upgrade require separate operator authorization; pass --authorize-image-preparation only for an approved build project and budget")
+func prepare(cmd *cobra.Command, action string, values settings) error {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return errors.New("preparation requires the Linux AMD64 or ARM64 package")
 	}
-	for _, tool := range []string{"git", "go"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			return fmt.Errorf("preparation requires %s", tool)
-		}
-	}
-	keypair, err := tls.LoadX509KeyPair(values["guest-cert"], values["guest-key"])
-	if err != nil {
-		return errors.New("preparation requires a valid private endpoint TLS cert and key")
-	}
-	ctx, cancel := context.WithTimeout(cmd.Context(), values.duration("timeout"))
-	defer cancel()
-	compute, err := gce.NewADCCompute(ctx)
+	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	var store *gce.Store
-	if values["image-project"] == "" {
-		store, err = gce.OpenStore(values["state-dir"], storeOptions(values, false))
-		if err != nil {
-			return err
+	if executable, err = filepath.EvalSymlinks(executable); err != nil {
+		return err
+	}
+	installed := filepath.Join(filepath.Dir(executable), "..", "libexec", "pulse-gce")
+	tools, err := preparationTools(filepath.Join(installed, "tools"))
+	if err != nil {
+		return err
+	}
+	guests := map[string]string{}
+	for _, arch := range []string{"arm64", "amd64"} {
+		file := values["guest-"+arch]
+		if file == "" {
+			file = filepath.Join(installed, "pulse-gce-guest-"+arch)
 		}
-		defer store.Close()
+		guests[arch] = file
 	}
-	endpoint, bind := values["prepare-endpoint"], values["prepare-bind"]
-	if endpoint == "" {
-		endpoint = values["guest-endpoint"]
-	}
-	if bind == "" {
-		bind = values["guest-bind"]
-	}
-	builder, err := gce.NewNativeBuilder(gce.NativeBuildConfig{Scope: scope(values), BuildAccount: values["build-account"], Endpoint: endpoint, Bind: bind, TLS: keypair, GuestBinaries: map[string]string{"arm64": values["guest-arm64"], "amd64": values["guest-amd64"]}, PerGuestLimit: values.duration("bootstrap-timeout"), ImageProject: values["image-project"], Owner: values["owner"]}, store, compute)
+	ctx, cancel := context.WithTimeout(cmd.Context(), values.duration("timeout"))
+	defer cancel()
+	builder, err := gce.NewNativeBuilder(ctx, gce.NativeBuildConfig{
+		Scope: scope(values), BuildAccount: values["build-account"], CanaryAccount: values["canary-account"], BuildBucket: values["build-bucket"],
+		GitTool: tools["git"], GoTool: tools["go"],
+		GuestBinaries: guests, PerGuestLimit: values.duration("bootstrap-timeout"), ImageProject: values["image-project"], Owner: values["owner"],
+	}, nil)
 	if err != nil {
 		return err
 	}
 	defer builder.Close()
-	if values["image-project"] != "" {
-		published, err := builder.PublishCloud(ctx, gce.GitResolver{}, values["c2j-version"])
-		return errors.Join(printRows(cmd, "images", published), err)
+	published, err := builder.PublishCloud(ctx, gce.GitResolver{Tool: tools["git"], GoTool: tools["go"]}, values["c2j-version"], action == "upgrade")
+	if err = errors.Join(printRows(cmd, "images", published), err); err != nil {
+		return err
 	}
-	return executePreparation(ctx, cmd, store, builder, values)
+	return savePreparationSettings(values)
 }
 
-func executePreparation(ctx context.Context, cmd *cobra.Command, store *gce.Store, builder *gce.NativeBuilder, values settings) error {
-	writer := cmd.ErrOrStderr()
-	interactive := values["progress"] == "interactive"
-	if values["progress"] == "auto" {
-		if file, ok := writer.(*os.File); ok {
-			if info, err := file.Stat(); err == nil {
-				interactive = info.Mode()&os.ModeCharDevice != 0
-			}
+func preparationTools(directory string) (map[string]string, error) {
+	_, err := os.Lstat(directory)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	tools := map[string]string{}
+	for _, tool := range []string{"git", "go"} {
+		candidate := tool
+		if err == nil {
+			candidate = filepath.Join(directory, tool)
 		}
-	}
-	if interactive {
-		defer fmt.Fprintln(writer)
-	}
-	progress := func(text string) {
-		if interactive {
-			fmt.Fprintf(writer, "\r%-70s", text)
-		} else {
-			fmt.Fprintln(writer, text)
+		program, lookupErr := exec.LookPath(candidate)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("preparation tool %s missing from the installation or manual PATH", tool)
 		}
+		tools[tool] = program
 	}
-	generation, err := gce.Prepare(ctx, store, gce.GitResolver{}, builder, gce.Preparation{Project: values["project"], Zone: values["zone"], Subnet: values["subnet"], Selector: values["c2j-version"], LockDigest: builder.LockDigest(), PerGuestLimit: values.duration("bootstrap-timeout"), Settings: values.saved(), SettingsSource: values["settings-source"], Progress: progress})
+	return tools, nil
+}
+
+func savePreparationSettings(values settings) error {
+	target := values["preparation-settings-file"]
+	directory := filepath.Dir(target)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	output, err := os.CreateTemp(directory, ".preparation-")
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "prepared %s at %s\n", generation.Selector, generation.Commit); err != nil {
+	defer os.Remove(output.Name())
+	data := settings{}
+	for _, spec := range append(append([]flagSpec{}, preparationScope...), maintenance...) {
+		if value := values[spec.name]; value != "" && spec.name != "config" {
+			data[spec.name] = value
+		}
+	}
+	encodeErr := json.NewEncoder(output).Encode(data)
+	if err := errors.Join(encodeErr, output.Sync(), output.Close()); err != nil {
 		return err
 	}
-	return printRows(cmd, "images", generation.Images)
+	return os.Rename(output.Name(), target)
 }

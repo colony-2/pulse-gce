@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +28,7 @@ func option(name, short, kind, initial, help string, aliases ...string) flagSpec
 var shared = []flagSpec{
 	option("config", "f", "path", "", "provider JSON settings file"),
 	option("owner", "o", "text", "", "provider owner"),
-	option("state-dir", "s", "path", "", "private owner directory", "vm-home"),
+	option("runtime-dir", "", "path", "", "reverse SDK base directory (no journal)"),
 	option("backend", "b", "enum", "gce", "assert GCE backend"),
 	option("mode", "m", "enum", "outbound", "reverse provider mode"),
 	option("collector", "a", "address", "", "reverse collector address", "outbound"),
@@ -55,7 +54,7 @@ var shared = []flagSpec{
 	option("total-capacity", "c", "int", "", "optional combined worker cap"),
 	option("project", "", "text", "", "GCE project ID"),
 	option("project-number", "", "text", "", "GCE project number for guest identity"),
-	option("image-project", "", "text", "", "dedicated image project; enables cloud-backed mode"),
+	option("image-project", "", "text", "", "dedicated image project (required)"),
 	option("image-project-number", "", "text", "", "reviewed dedicated image project number"),
 	option("serial-view", "", "text", "", "full restricted Cloud Logging serial view name"),
 	option("preemption-view", "", "text", "", "full restricted Cloud Logging preemption view name"),
@@ -66,22 +65,27 @@ var shared = []flagSpec{
 	option("guest-bind", "", "address", "", "private HTTPS bind address"),
 	option("guest-cert", "", "path", "", "guest endpoint TLS certificate"),
 	option("guest-key", "", "path", "", "guest endpoint TLS key"),
-	option("log-directory", "", "path", "", "private owner archive directory"),
-	option("log-max-age", "", "duration", "72h", "minimum completed-log age before expiry"),
-	option("log-max-bytes", "", "int64", "1073741824", "logical owner archive budget"),
-	option("log-compress", "", "bool", "true", "compress stored records"),
 }
+var preparationScope = func() []flagSpec {
+	var specs []flagSpec
+	for _, spec := range shared {
+		switch spec.name {
+		case "config", "owner", "project", "project-number", "image-project", "image-project-number", "zone", "subnet", "guest-account":
+			specs = append(specs, spec)
+		}
+	}
+	return specs
+}()
 var maintenance = []flagSpec{
 	option("c2j-version", "", "text", "bundled", "c2j selector: bundled, main, latest, version or commit"),
 	option("timeout", "", "duration", "2h", "whole preparation timeout"),
 	option("bootstrap-timeout", "", "duration", "45m", "maximum time per preparation guest"),
-	option("progress", "", "enum", "auto", "maintenance progress: auto, interactive or linear"),
 	option("guest-arm64", "", "path", "", "trusted Linux ARM64 guest supervisor binary"),
 	option("guest-amd64", "", "path", "", "trusted Linux AMD64 guest supervisor binary"),
 	option("build-account", "", "text", "", "separate image build guest service account"),
-	option("prepare-endpoint", "", "text", "", "separate private build endpoint (defaults to guest-endpoint)"),
-	option("prepare-bind", "", "address", "", "separate private build listen address (defaults to guest-bind)"),
-	option("authorize-image-preparation", "", "bool", "false", "assert separate operator authorization for native build VMs"),
+	option("canary-account", "", "text", "", "separate verification guest service account"),
+	option("build-bucket", "", "text", "", "private bootstrap build-input bucket"),
+	option("preparation-account", "", "text", "", "bootstrap reference for the expected ADC principal"),
 }
 var (
 	jsonFlag  = option("json", "j", "bool", "false", "write JSON")
@@ -310,33 +314,6 @@ func decodeSettings(decoder *json.Decoder, base string) (settings, error) {
 	return tier, nil
 }
 
-func fromCatalog(raw map[string]json.RawMessage, base string) (settings, error) {
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return nil, err
-	}
-	return decodeSettings(json.NewDecoder(bytes.NewReader(data)), base)
-}
-
-func (values settings) saved() map[string]json.RawMessage {
-	output := map[string]json.RawMessage{}
-	for key, value := range values {
-		if key == "reconnect-attempts" || key == "config" || key == "authorize-image-preparation" {
-			continue
-		}
-		spec, ok := settingSpecs()[key]
-		if !ok || value == "" {
-			continue
-		}
-		if spec.kind == "bool" || spec.kind == "int" || spec.kind == "int64" {
-			output[key] = json.RawMessage(value)
-			continue
-		}
-		output[key], _ = json.Marshal(value)
-	}
-	return output
-}
-
 func merge(values settings, tiers ...settings) settings {
 	result := settings{}
 	for key, value := range values {
@@ -351,10 +328,24 @@ func merge(values settings, tiers ...settings) settings {
 }
 
 func (values settings) validate(action string) error {
+	if values["image-project"] == "" || values["image-project"] == values["project"] {
+		return errors.New("a dedicated --image-project distinct from --project is required; run bootstrap first")
+	}
+	if action == "setup" || action == "upgrade" {
+		if values.duration("timeout") <= 0 || values.duration("bootstrap-timeout") <= 0 || values.duration("bootstrap-timeout") > 45*time.Minute {
+			return errors.New("invalid preparation timeout")
+		}
+		for _, key := range []string{"owner", "project", "project-number", "image-project-number", "zone", "subnet", "guest-account", "build-account", "canary-account", "build-bucket"} {
+			if values[key] == "" {
+				return fmt.Errorf("preparation requires %s from the bootstrap configuration", key)
+			}
+		}
+		return nil
+	}
 	if values["backend"] != "gce" || values["mode"] != "outbound" || values["reverse-transport"] != "tls" {
 		return errors.New("GCE supports only --backend gce, outbound mode, and TLS reverse transport")
 	}
-	for _, key := range []string{"linux-capacity", "total-capacity", "log-max-bytes", "rpc-concurrency", "max-message-bytes", "reconnect-attempts", "limit", "offset"} {
+	for _, key := range []string{"linux-capacity", "total-capacity", "rpc-concurrency", "max-message-bytes", "reconnect-attempts", "limit", "offset"} {
 		if values.int64(key) < 0 && key != "reconnect-attempts" {
 			return fmt.Errorf("negative %s", key)
 		}
@@ -372,19 +363,6 @@ func (values settings) validate(action string) error {
 	}
 	if values.duration("reconnect-max-delay") < values.duration("reconnect-initial-delay") || values.duration("reconnect-reset-after") < 0 {
 		return errors.New("invalid reconnect delays")
-	}
-	if values.duration("log-max-age") < 72*time.Hour {
-		return errors.New("log-max-age must be at least 72h")
-	}
-	if action == "setup" || action == "upgrade" {
-		if values.duration("timeout") <= 0 || values.duration("bootstrap-timeout") <= 0 || values.duration("bootstrap-timeout") > 45*time.Minute {
-			return errors.New("invalid preparation timeout")
-		}
-		switch values["progress"] {
-		case "auto", "linear", "interactive":
-		default:
-			return errors.New("invalid preparation progress mode")
-		}
 	}
 	cert, key := values["tls-cert"], values["tls-key"]
 	if (cert == "") != (key == "") {

@@ -73,7 +73,7 @@ func TestCloudIndependentBatchWhilePreviousIOStaysBlocked(test *testing.T) {
 		scope.Subnet, scope.GuestAccount = "private-subnet", "guest@test"
 		const endpoint = "https://guest.invalid"
 		provider, err := New(Config{Owner: "test", Scope: scope, GuestEndpoint: endpoint, ProvisionLimit: time.Second,
-			Cloud: &CloudConfig{ImageProject: "image-test", SerialView: "projects/log-test/locations/global/buckets/worker/views/pulse"}}, nil, backend)
+			Cloud: &CloudConfig{ImageProject: "image-test", SerialView: "projects/log-test/locations/global/buckets/worker/views/pulse"}}, backend)
 		if err != nil {
 			test.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestCloudSourceRetryRequiresExactRejectionAndAbsence(test *testing.T) {
 					writer.WriteHeader(500)
 				}
 			})
-			provider, err := New(Config{Owner: "test", Scope: scope, GuestEndpoint: "https://guest.invalid", Poll: time.Millisecond, Cloud: &CloudConfig{ImageProject: "image-test", SerialView: "projects/log-test/locations/global/buckets/worker/views/pulse"}}, nil, compute)
+			provider, err := New(Config{Owner: "test", Scope: scope, GuestEndpoint: "https://guest.invalid", Poll: time.Millisecond, Cloud: &CloudConfig{ImageProject: "image-test", SerialView: "projects/log-test/locations/global/buckets/worker/views/pulse"}}, compute)
 			if err != nil {
 				test.Fatal(err)
 			}

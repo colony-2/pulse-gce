@@ -20,79 +20,64 @@ func captureSettings(test *testing.T, home, working string, args ...string) (set
 	return captured, err
 }
 
-func TestCLICompatibility(test *testing.T) {
+const fixturePreparation = `{"owner":"prepare-owner","project":"worker-test","project-number":"1001","image-project":"image-test","image-project-number":"2002","zone":"us-central1-a","subnet":"projects/worker-test/regions/us-central1/subnetworks/private","guest-account":"pulse-guest@worker-test.iam.gserviceaccount.com","build-account":"pulse-bake@worker-test.iam.gserviceaccount.com","canary-account":"pulse-check@worker-test.iam.gserviceaccount.com","preparation-account":"pulse-prep@worker-test.iam.gserviceaccount.com","build-bucket":"pulse-inputs"}`
+
+func TestPreparationUsesBootstrapConfigWithoutServing(test *testing.T) {
 	home, working := test.TempDir(), test.TempDir()
-	for _, action := range []string{"setup", "upgrade", "server"} {
-		test.Run(action, func(test *testing.T) {
-			canonical, err := captureSettings(test, home, working, "--owner=owner", action, "-a", "EXAMPLE.test.:0443", "--tls-ca=./pki/ca", "--tls-cert=pki/cert", "--tls-key=./pki/key", "--tls-server-name=server.example.test")
-			if err != nil {
-				test.Fatal(err)
-			}
-			legacy, err := captureSettings(test, home, working, action, "-o", "owner", "--outbound", "example.test:443", "--ca=pki/ca", "--cert=./pki/cert", "--key=pki/key", "--server-name=SERVER.example.test.", "--reconnect-attempts=1")
-			if err != nil {
-				test.Fatal(err)
-			}
-			for _, key := range []string{"mode", "collector", "tls-ca", "tls-cert", "tls-key", "tls-server-name", "reconnect-max-delay", "reconnect-reset-after"} {
-				if canonical[key] != legacy[key] {
-					test.Fatalf("alias mismatch for %s: %q vs %q", key, canonical[key], legacy[key])
-				}
-			}
-			if _, ok := legacy.saved()["reconnect-attempts"]; ok {
-				test.Fatal("deprecated attempts was persisted")
-			}
-		})
+	dir := filepath.Join(home, ".pulse", "gce")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		test.Fatal(err)
 	}
-	expected, err := captureSettings(test, home, working, "setup")
-	if err != nil || expected["c2j-version"] != "bundled" || expected.duration("timeout") != 2*time.Hour || expected.duration("bootstrap-timeout") != 45*time.Minute || expected.duration("startup-timeout") != 30*time.Second || expected.duration("log-max-age") != 72*time.Hour || expected.integer("linux-capacity") != 1 || !expected.boolean("log-compress") {
-		test.Fatalf("unexpected defaults %v, %v", expected, err)
+	path := filepath.Join(dir, "preparation.json")
+	if err := os.WriteFile(path, []byte(fixturePreparation), 0600); err != nil {
+		test.Fatal(err)
 	}
-	for _, selector := range []string{"main", "latest", "v0.0.99", "16a70afc05294f99fb8badbd605d6bb3f6dacda4", "bundled"} {
-		for _, action := range []string{"setup", "upgrade"} {
-			values, err := captureSettings(test, home, working, action, "--c2j-version="+selector)
-			if err != nil || values["c2j-version"] != selector {
-				test.Fatalf("selector %q: %v %v", selector, values, err)
+	serving := filepath.Join(dir, "provider.json")
+	if err := os.WriteFile(serving, []byte(`{"image-project":"serving-images","owner":"server","guest-cert":"not-readable.pem","shared-key-file":"not-readable.secret"}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	for _, action := range []string{"setup", "upgrade"} {
+		values, err := captureSettings(test, home, working, action, "--c2j-version", "main")
+		if err != nil || values["image-project"] != "image-test" || values["c2j-version"] != "main" || values["guest-cert"] != "" || values.duration("timeout") != 2*time.Hour {
+			test.Fatalf("%s: unexpected configuration %v, %v", action, values, err)
+		}
+		for _, unsupported := range []string{"--authorize-image-preparation", "--prepare-endpoint=https://guest.invalid", "--prepare-bind=localhost:443", "--guest-bind=localhost:443", "--guest-cert=tls.pem", "--collector=collector.invalid:443"} {
+			if values, err := captureSettings(test, home, working, action, unsupported); err == nil || values != nil {
+				test.Fatalf("%s accepted %s: %v, %v", action, unsupported, values, err)
 			}
 		}
-	}
-}
-
-func TestAliasesTiersRejectBeforeDispatch(test *testing.T) {
-	home, working, configDir := test.TempDir(), test.TempDir(), test.TempDir()
-	path := filepath.Join(configDir, "settings.json")
-	write := func(data string) {
-		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		if err := savePreparationSettings(values); err != nil {
 			test.Fatal(err)
 		}
 	}
-	write(`{"outbound":"legacy.example:443","ca":"./ca.pem","tls-cert":"client.pem","tls-key":"key.pem","linux-capacity":7,"total-capacity":3,"log-compress":true,"owner":"saved","c2j-version":"main","reconnect-reset-after":"1m","reconnect-attempts":1}`)
-	values, err := captureSettings(test, home, working, "-f", path, "setup", "-a", "new.example:443", "--ca", "./new-ca.pem", "-c", "0", "-l0", "--log-compress=false", "--reconnect-reset-after=0", "--c2j-version=bundled")
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), `"c2j-version":"main"`) || strings.Contains(string(data), "shared-key") {
+		test.Fatalf("unexpected persisted preparation configuration: %q, %v", data, err)
+	}
+	data, err = os.ReadFile(serving)
+	if err != nil || !strings.Contains(string(data), `"image-project":"serving-images"`) {
+		test.Fatalf("serving config changed: %q, %v", data, err)
+	}
+}
+
+func TestServingAliasesAndCloudRequired(test *testing.T) {
+	home, working := test.TempDir(), test.TempDir()
+	for _, action := range []string{"setup", "upgrade", "server", "images", "status", "launches", "logs", "clean"} {
+		if values, err := captureSettings(test, home, working, action); err == nil || values != nil || !strings.Contains(err.Error(), "image-project") {
+			test.Fatalf("%s did not require cloud configuration: %v, %v", action, values, err)
+		}
+	}
+	canonical, err := captureSettings(test, home, working, "--owner=owner", "server", "--image-project=image-test", "-a", "EXAMPLE.test.:0443", "--tls-ca=./pki/ca", "--tls-cert=pki/cert", "--tls-key=./pki/key", "--tls-server-name=server.example.test")
 	if err != nil {
 		test.Fatal(err)
 	}
-	if values["collector"] != "new.example:443" || values["tls-ca"] != filepath.Join(working, "new-ca.pem") || values["tls-cert"] != filepath.Join(configDir, "client.pem") || values["c2j-version"] != "bundled" || values.integer("total-capacity") != 0 || values.integer("linux-capacity") != 0 || values.boolean("log-compress") || values.duration("reconnect-reset-after") != 0 {
-		test.Fatalf("precedence %+v", values)
+	aliases, err := captureSettings(test, home, working, "server", "--image-project=image-test", "-o", "owner", "--outbound", "example.test:443", "--ca=pki/ca", "--cert=./pki/cert", "--key=pki/key", "--server-name=SERVER.example.test.", "--reconnect-attempts=1")
+	if err != nil {
+		test.Fatal(err)
 	}
-	write(`{"collector":"saved.example:443","tls-ca":"./ca.pem","ca":"ca.pem","owner":"saved","tls-cert":"cert","tls-key":"key"}`)
-	values, err = captureSettings(test, home, working, "setup", "-f", path, "--outbound", "cli.example:443", "--collector", "CLI.example.:00443")
-	if err != nil || values["collector"] != "cli.example:443" {
-		test.Fatalf("same-tier normalized alias %+v %v", values, err)
-	}
-	for _, args := range [][]string{
-		{"setup", "--outbound", "legacy.example:443", "-a", "canonical.example:443"},
-		{"upgrade", "-a", "canonical.example:443", "--outbound", "legacy.example:443"},
-		{"server", "--c2j-version=main"},
-		{"setup", "--backend=docker"},
-		{"setup", "--docker-socket=/tmp/docker.sock"},
-		{"setup", "--shared-key-env=KEY", "--reverse-auth=mutual-key", "--reverse-transport=http"},
-		{"setup", "--mode=INBOUND", "--outbound", "example.test:443"},
-		{"logs", "id", "--stream=stdout", "--json"},
-	} {
-		if values, err := captureSettings(test, home, working, args...); err == nil || values != nil {
-			test.Fatalf("unexpected dispatch for %v: %v %v", args, values, err)
+	for _, key := range []string{"mode", "collector", "tls-ca", "tls-cert", "tls-key", "tls-server-name", "reconnect-max-delay", "reconnect-reset-after"} {
+		if canonical[key] != aliases[key] {
+			test.Fatalf("alias mismatch for %s: %q vs %q", key, canonical[key], aliases[key])
 		}
-	}
-	write(`{"collector":"saved.example:443","outbound":"other.example:443"}`)
-	if values, err := captureSettings(test, home, working, "-f", path, "upgrade", "-a", "changed.example:443"); err == nil || !strings.Contains(err.Error(), "collector") || values != nil {
-		test.Fatalf("saved alias conflict %v %v", values, err)
 	}
 }

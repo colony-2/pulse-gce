@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,20 @@ import (
 	api "github.com/colony-2/pulse-provider-api"
 	"github.com/colony-2/pulse-provider-api/plugin"
 )
+
+const loopbackLease = "SENTINEL-loopback-only-lease\x00with exact bytes\n"
+
+type identityFunc func(context.Context, string, string) (gce.GuestIdentity, error)
+
+func (verify identityFunc) Verify(ctx context.Context, token, audience string) (gce.GuestIdentity, error) {
+	return verify(ctx, token, audience)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (trip roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return trip(request)
+}
 
 func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 	for _, tighter := range []string{"caller", "sdk"} {
@@ -54,8 +69,16 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 			const amdImage = "pulse-i-amd64-k-" + nonce
 			const amdPath = "projects/image-test/global/images/" + amdImage
 			amdCandidate := map[string]any{"id": "101", "name": amdImage, "selfLink": amdPath, "architecture": "X86_64", "status": "READY", "creationTimestamp": "2026-01-01T00:00:00Z", "sourceDiskId": "20", "labels": candidate["labels"]}
+			const refreshNonce = "22222222222222222222222222222222"
+			const refreshImage = "pulse-i-arm64-l-" + refreshNonce
+			const refreshPath = "projects/image-test/global/images/" + refreshImage
+			refresh := map[string]any{"id": "102", "name": refreshImage, "selfLink": refreshPath, "architecture": "ARM64", "status": "READY", "creationTimestamp": "2026-02-01T00:00:00Z", "sourceDiskId": "21",
+				"labels": map[string]string{"pulse-attempt": refreshNonce, "pulse-scope": fmt.Sprintf("%x", group[:16]), "pulse-contract": "ubuntu2604-v1", "pulse-commit": strings.Repeat("b", 40), "pulse-build-a": refreshNonce, "pulse-build-b": refreshNonce, "pulse-published": "verified-v1"}}
+			var published atomic.Bool
 			var mu sync.Mutex
 			calls := map[string]int{}
+			bootPaths := map[string]string{}
+			bootIDs := map[string]string{}
 			var slowName, receiptName, leaseName string
 			started := make(chan struct{}, 8)
 			leaseSeen := make(chan struct{}, 8)
@@ -90,9 +113,15 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 				write := func(value any) { _ = json.NewEncoder(writer).Encode(value) }
 				switch {
 				case request.Method == http.MethodGet && path == "/projects/image-test/global/images":
-					write(map[string]any{"items": []any{candidate, amdCandidate}})
+					images := []any{candidate, amdCandidate}
+					if published.Load() {
+						images = append(images, refresh)
+					}
+					write(map[string]any{"items": images})
 				case request.Method == http.MethodGet && path == "/"+imagePath:
 					write(candidate)
+				case request.Method == http.MethodGet && path == "/"+refreshPath && published.Load():
+					write(refresh)
 				case request.Method == http.MethodGet && path == "/"+amdPath:
 					writer.Header().Set(stallHeader, "preflight")
 					write(amdCandidate)
@@ -100,6 +129,7 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 					var body struct {
 						Name   string
 						Labels map[string]string
+						Disks  []struct{ InitializeParams struct{ SourceImage string } }
 					}
 					if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 						test.Error(err)
@@ -108,6 +138,11 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 					key := body.Labels["pulse-launch-key"]
 					mu.Lock()
 					calls[key]++
+					if len(body.Disks) == 1 {
+						source := body.Disks[0].InitializeParams.SourceImage
+						bootPaths[key] = source
+						bootIDs[body.Name] = map[string]string{imagePath: "100", amdPath: "101", refreshPath: "102"}[source]
+					}
 					if key == keyFor("slow-insert") {
 						slowName = body.Name
 					}
@@ -169,8 +204,9 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 					if name == leaseName {
 						writer.Header().Set(stallHeader, "guest-disk")
 					}
+					sourceID := bootIDs[name]
 					mu.Unlock()
-					write(map[string]any{"id": "300", "sourceImageId": "100", "labels": map[string]string{"pulse-attempt": strings.TrimPrefix(name, "pulse-w-")}})
+					write(map[string]any{"id": "300", "sourceImageId": sourceID, "labels": map[string]string{"pulse-attempt": strings.TrimPrefix(name, "pulse-w-")}})
 				default:
 					test.Errorf("unexpected cloud request %s %s", request.Method, request.URL)
 					http.NotFound(writer, request)
@@ -201,7 +237,7 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 				test.Fatal(err)
 			}
 			makeProvider := func() *gce.Provider {
-				provider, err := gce.New(gce.Config{Scope: scope, Owner: "cloud", GuestEndpoint: endpoint, Cloud: &gce.CloudConfig{ImageProject: "image-test", SerialView: "projects/logging-test/locations/global/buckets/workers/views/pulse-serial"}}, nil, compute)
+				provider, err := gce.New(gce.Config{Scope: scope, Owner: "cloud", GuestEndpoint: endpoint, Cloud: &gce.CloudConfig{ImageProject: "image-test", SerialView: "projects/logging-test/locations/global/buckets/workers/views/pulse-serial"}}, compute)
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -333,6 +369,17 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 			if code, err := post("lease", keyFor("slow-insert"), name); err != nil || code != http.StatusGone {
 				test.Fatalf("late lease: %d %v", code, err)
 			}
+			published.Store(true)
+			rows, _, _, err = remote.SubmitDetailed(ctx, []api.Launch{launch("after-refresh")}, api.SubmitOptions{})
+			if err != nil || len(rows) != 1 || rows[0].Status != api.Accepted {
+				test.Fatalf("refresh handoff without restart: %v %v", rows, err)
+			}
+			mu.Lock()
+			previous, next := bootPaths[keyFor("fast")], bootPaths[keyFor("after-refresh")]
+			mu.Unlock()
+			if previous != imagePath || next != refreshPath {
+				test.Fatalf("accepted and new worker image paths: %q, %q", previous, next)
+			}
 			short, stopShort := context.WithTimeout(ctx, 180*time.Millisecond)
 			rows, observations, _, err = remote.SubmitDetailed(short, []api.Launch{launch("not-sent")}, api.SubmitOptions{})
 			stopShort()
@@ -371,7 +418,7 @@ func TestCloudReverseDeadlineAndRestart(test *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(calls) != 6 || calls[keyFor("not-sent")] != 0 || calls[keyFor("slow-preflight")] != 0 {
+			if len(calls) != 7 || calls[keyFor("not-sent")] != 0 || calls[keyFor("slow-preflight")] != 0 {
 				test.Fatalf("unexpected sends: %v", calls)
 			}
 			for _, count := range calls {

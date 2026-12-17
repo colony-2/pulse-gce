@@ -26,5 +26,5 @@ sequence:
 outputs:
   api_version: c2.build-hook/v1
   status: ${{ sequence.offline_candidate_checks.outputs.stdout }}
-  summary: Mocked IAM and rerunnable bootstrap, pinned loopback Compute, reverse TLS deadline and guest handoff, cloud image/inspection safety, legacy regression checks, and builds. See pulse-gce-tests.log.
+  summary: Offline bootstrap recovery and IAM scope, endpoint-free preparation, pinned loopback Compute, reverse TLS and guest handoff, cloud image and inspection safety, and both Linux bundles. See pulse-gce-tests.log.
   artifact_refs: ${{ jq(sequence.offline_candidate_checks.artifacts, 'with_entries(select(.key == "pulse-gce-tests.log"))') }}

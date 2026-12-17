@@ -1,149 +1,50 @@
-# Operator setup
+# Pulse GCE operator setup
 
-Building the CLI, inspecting local state (`images`, `status`, `launches`,
-`logs`), and running the offline tests do not require Google or collector
-credentials. Native `setup`/`upgrade` creates paid GCE resources. Run it only
-in a separately authorized project with quota, budget, private networking,
-and a designated cleanup owner. IAM setup is also a separate operator action.
+## Bootstrap once
 
-## Required configuration
+Use a reviewed plan with the ID of a **new** image project and an existing worker project, its numeric project number, and a subnet in the selected zone's region. Confirm the billing account, parent, organization image policy, worker quota and API reachability first. Select a zone that supports both fixed machine profiles. The existing network owner must supply the routes, firewall and outbound access; bootstrap does not modify them.
 
-Use flags or a private JSON config (`--config`, default
-`~/.pulse/gce/provider.json`, owner-only permissions such as `0600`). JSON
-uses the flag names without `--`. Paths in JSON are relative to that file;
-paths on the command line are relative to the working directory. Store only
-references, not credentials, in the config. See the [README](../README.md)
-for how explicit flags, the file, and successfully activated settings interact.
-
-| Setting or input | `setup` / `upgrade` | `server` | Where it comes from |
-| --- | --- | --- | --- |
-| `project`, `project-number`, `zone`, `subnet` | Required | Required; must match the prepared scope | Cloud operator: project ID, numeric project number (use a JSON string), zone supporting both fixed profiles, and private subnet resource path `projects/PROJECT/regions/REGION/subnetworks/SUBNET` |
-| `guest-account` | Required for the canary | Required for workers | Unprivileged worker service account email, printed by the IAM helper |
-| `build-account` | Required for the builder, distinct from `guest-account` | Not used | Unprivileged build VM service account email, printed by the helper |
-| Application Default Credentials (ADC) | Required: preparation caller | Required: runtime caller | Separate host identities, **not** either guest service account. See below |
-| `guest-cert`, `guest-key` | Required | Required | Operator-managed PEM certificate chain and matching private key. It must cover the active endpoint hostname; the guest must trust its chain |
-| HTTPS origin and local bind address | Required: `prepare-endpoint`, `prepare-bind`, falling back independently to `guest-endpoint`, `guest-bind` | Required: `guest-endpoint`, `guest-bind` | Operator's private DNS/address, route, and listen address. The endpoint is a bare `https://host[:port]` origin; bind is `host:port` |
-| `guest-arm64`, `guest-amd64`, Git and Go | Required | Not used | Trusted Linux supervisor binaries built from this release for both architectures, plus host Git and Go; see [build commands](../README.md#native-preparation-separate-approval-required) |
-| `authorize-image-preparation` | Required as `--authorize-image-preparation` each time; never saved | Not used | Explicit operator authorization for native build VMs |
-| `owner`, `collector` | Not used to contact a collector | Required | Operator's stable owner identifier and the collector operator's `host:port` |
-| `reverse-auth` and collector credential references | Collector not contacted; configured references still must satisfy CLI validation | Required credentials for the chosen mode; default mode is `mtls` | Collector operator and the host secret store; see below |
-| Verified active image pair | Created or reused; neither image activates alone | Needed to offer bases and accept work | Successful preparation under the same scope; inspect with `pulse-gce images --json` |
-
-Both commands use the same private, durable state (`state-dir`, default
-`~/.pulse/gce/state`). If set, `log-directory` moves the owner journal and
-locks with the transcript; use the same overrides for preparation, serving
-and local inspection. Restrict filesystem access and protect backups. If the
-build and runtime processes share a host, select their credentials separately
-and use different listener addresses for preparation and serving. The CLI
-uses `guest-cert`/`guest-key` for both listeners; provide a chain valid for
-both endpoints or override those references for the invocation that needs it.
-A successful preparation saves effective settings, so use the intended server
-references in the private config or pass explicit server overrides.
-
-Optional preparation settings: `c2j-version` (`bundled` by default; also
-`main`, `latest`, a version, or a commit), `timeout` (`2h`),
-`bootstrap-timeout` (`45m`, also the maximum), and `progress` (`auto`).
-Optional server settings include `name` (collector identity; defaults to
-`owner`), `linux-capacity` (default `1`), `total-capacity` (additional cap),
-plus reverse connection/RPC and poll settings. `log-max-age` defaults to
-`72h`, `log-max-bytes` to 1 GiB, and `log-compress` to `true`. See the command
-help for advanced flags. The supported transport is always outbound TLS.
-
-## Credentials the operator supplies
-
-- **Google API access:** Configure [ADC][adc] for the process. On Google
-  Cloud, prefer an attached caller identity on the preparation or runtime
-  host (with the `cloud-platform` scope on Compute Engine). Elsewhere, use
-  [Workload Identity Federation][wif] or operator-approved short-lived
-  impersonation. For example, `GOOGLE_APPLICATION_CREDENTIALS` can point
-  to a protected federation configuration file rather than a service account
-  key. For Go, `gcloud auth application-default login --impersonate-service-account=EMAIL`
-  can set up local ADC when an administrator has already authorized the caller
-  to impersonate that specific account. A plain `gcloud auth login` is not an
-  ADC setup. Do not share the preparation ADC with `server`, or put ADC
-  material in guest images, Pulse settings, or command arguments.
-- **Collector reverse TLS:** In `mtls` mode, set both `tls-cert` and `tls-key`
-  to protected PEM files for the identity registered with the collector. For
-  `mutual-key`, set `reverse-auth` accordingly and provide exactly one of
-  `shared-key-file` (preferred: a private regular file, e.g. `0600`) or
-  `shared-key-env` (the **variable name**; inject its value from a secret store
-  into the server service). Do not use a client cert/key in this mode. Do not
-  paste the secret on the command line. For either mode, optionally set
-  `tls-ca` to a PEM trust bundle (replaces system roots) and
-  `tls-server-name` to the expected TLS hostname (defaults to the collector
-  hostname). The collector operator must configure the matching identity and
-  auth mode. The build process does not read the collector's secret values.
-- **Private HTTPS:** Supply the private endpoint key as an owner-readable
-  secret file and the matching chain as `guest-cert`. The worker and build
-  base must trust the issuing CA; collector `tls-ca` only configures outbound
-  collector trust, not guest trust. Allow private reachability from the subnet
-  to the applicable endpoint and to JobDB. Builders also need allowlisted
-  egress for the pinned build dependencies; the host needs the canonical c2j
-  Git remote and access to Google Compute/auth and token verification keys.
-- **Guest and job credentials:** GCE metadata issues the signed guest
-  identity token; the attached account has no project roles. The collector
-  submits the JobDB lease for the job. No operator-configured lease, lease
-  file, or guest service account key is needed. The provider hands the lease
-  to the matching guest once and the supervisor passes it to c2j on stdin.
-
-## Provision identities and roles
-
-[`scripts/setup-iam.sh`](../scripts/setup-iam.sh) previews its commands
-without invoking `gcloud`. It targets an existing subnet in the same project.
-Choose a dedicated worker project and an unused `--prefix` (default
-`pulse-gce`). Use 5 to 20 characters: lowercase letters, digits, or hyphens;
-start with a letter and end with a letter or digit. The longest account suffix,
-`-worker-vm`, takes 10 of the 30 characters allowed in a service account ID.
-Both preview and apply validate all generated account IDs before any `gcloud`
-call. For example:
-
-```bash
-# Preview (no credentials or network access needed)
-bash scripts/setup-iam.sh --project example-pulse --region us-central1 --subnet workers
-
-# Only after review and project/IAM authorization; substitute actual values
-bash scripts/setup-iam.sh --project example-pulse --region us-central1 --subnet workers --apply
+```json
+{
+  "image_project": "pulse-images-example",
+  "image_parent": "folder/123456789",
+  "image_billing": "AAAAAA-BBBBBB-CCCCCC",
+  "worker_project": "pulse-workers-example",
+  "worker_project_number": "123456789012",
+  "zone": "us-central1-a",
+  "subnet": "pulse-private",
+  "owner": "pulse-example",
+  "account_prefix": "pulse-example",
+  "preparation_principals": ["user:operator@example.org"],
+  "runtime_attach_principals": []
+}
 ```
 
-Apply uses the active `gcloud` operator identity, which must be authorized to
-create service accounts and custom roles and edit policy on the named project,
-subnet and service accounts. It is separate from process ADC. Have the project
-owner enable the IAM and Compute APIs and, for runtime preemption evidence,
-the Cloud Logging API. Enable the IAM Credentials API if your ADC flow needs
-impersonation. Existing project, network, firewall, DNS, quota, budget, API
-enablement, and attached-host or federation configuration are operator inputs;
-the helper does not create or change them. For Shared VPC, have its host
-administrator configure the corresponding subnet-only access to the two
-caller identities instead of applying this same-project helper unmodified.
+`preparation_principals` can also contain approved, narrowly selected Workload Identity Federation `principal://` or `principalSet://` members. Bootstrap does not create or change an identity pool. An empty list makes no impersonation grants. The optional `runtime_attach_principals` only permits approved principals to attach the runtime identity; it does not change any host.
 
-The helper creates four service accounts and three custom roles:
+Run `bash scripts/bootstrap-cloud.sh plan.json` for an offline preview. After separate approval, `bash scripts/bootstrap-cloud.sh plan.json --apply` creates the image project, links billing, enables the required APIs and creates the keyless preparation, runtime, bake, canary and worker accounts. It scopes the build input bucket grant to preparation only. It does not create logging views, route or firewall rules, certificates, service-account keys, a collector enrollment, or any hosts. Neither preparation nor runtime receives image-deletion permission.
 
-| Identity | Granted access |
-| --- | --- |
-| Runtime ADC | Project-scoped worker instance and disk lifecycle, zonal operation reads, and prepared image use; Cloud Logging entry reads for system-event preemption evidence. No image creation/deletion or serial output access |
-| Preparation ADC | Project-scoped builder/canary lifecycle, serial readiness checks, generation image creation/verification/cleanup, and zonal/global operation reads. No Cloud Logging entry reads |
-| Both callers | `compute.subnetworks.use` on only the selected subnet; no external IP permission. Runtime can attach only the worker account; preparation can attach the builder account for bake and the worker account for canaries. `roles/iam.serviceAccountUser` is bound on those specific service accounts, not the project |
-| Worker and build VM accounts | No project roles, no key creation; used as the distinct attached identities |
+Preserve `plan.json.pulse-state.json` beside the unchanged plan. If an operation or reply is interrupted, rerun with the same plan and state. Bootstrap reads existing ownership markers and numeric IDs before resuming; do not delete the state to bypass a mismatch. An existing project or bucket is never adopted by name. Reapply to a complete environment performs no cloud mutations. Protect the generated `plan.json.preparation.json` with mode `0600`.
 
-These are the grants made by the legacy same-project helper, not a minimum set
-for GCE. [Cloud-backed mode](cloud-mode.md) scopes existing-resource actions,
-separates images, and grants access to specific log views. In legacy mode,
-the application checks resource ownership, but the project-level log grant is
-not restricted to its query filter. The helper creates no key, credential file, secret, or
-human/CI impersonation grant. An authorized operator must separately attach
-the caller identities to their hosts or configure access through their chosen
-ADC flow. Use the printed service account emails and subnet path as references,
-not as credential material.
+## Prepare from Linux
 
-Apply is create-only, not an IAM migration tool. It stops on the first failing
-command and may have applied earlier commands. On failure or a name collision,
-inspect the printed command and current IAM state before manually completing
-or undoing the reviewed changes; do not delete a pre-existing identity.
+On Linux AMD64 or ARM64 with Nix installed, install `github:colony-2/pulse-gce/RELEASE_REF#pulse-gce` with `nix profile install`, substituting the actual release tag or commit. This includes both guest executables and the pinned Go 1.26 and Git tools; preparation uses the installed tools rather than `PATH`, with host CA trust. For a manual installation, unpack the matching standalone archive, retain its `libexec/pulse-gce` layout and supply Git with HTTPS support and Go 1.26 on `PATH`.
 
-The helper is tested against mocked `gcloud`, not a live IAM policy. Before
-production use, confirm the project's actual IAM/organization policy, native
-boot on both architectures, private reachability, genuine Google guest
-identity verification, and the target collector's deadline compatibility.
+Install the generated prep configuration as `~/.pulse/gce/preparation.json`, or pass `--config` explicitly. Settings files use flag names without `--`; paths in a file are relative to that file. Only nonsecret preparation settings are saved to the default prep path after success. The separate serving config is not read or overwritten.
 
-[adc]: https://cloud.google.com/docs/authentication/provide-credentials-adc
-[wif]: https://cloud.google.com/iam/docs/workload-identity-federation
+On a workstation, use `gcloud auth application-default login --impersonate-service-account=PREPARATION_ACCOUNT`. For off-cloud automation, point `GOOGLE_APPLICATION_CREDENTIALS` at the approved federated credential configuration that impersonates the same preparation account. Inside GCE, attach the preparation identity to an operator-chosen caller with the required Cloud Platform scope; no host is provisioned by bootstrap. Do not create service-account keys. The caller needs outbound connectivity to Git/build dependencies and approved Google auth, Compute, Storage and verification APIs. The ephemeral guests use the supplied subnet and need their own private reachability to metadata and the APIs and package sources used during preparation.
+
+```sh
+pulse-gce setup --c2j-version main
+pulse-gce upgrade --c2j-version main
+```
+
+These commands can create billable GCE resources. Run under the approved quota and budget; there is no extra confirmation prompt. `setup` compares the selected image for each architecture to the pinned inputs, and builds if only an older image matches. Explicit `upgrade` always builds. Serialize preparation commands for an environment. Only the two executable inputs are uploaded to private Cloud Storage. The bake guest receives a short-lived, object-scoped credential sealed to its ephemeral key and downloads the pinned generations. Compute creates the candidate from the bake VM's disk, and the CLI reads a native canary's signed, sealed proof through Compute serial output. Failed verification does not label a candidate as eligible. If publication is unconfirmed, inspect the reported exact image ID before another run. Image failures are per architecture; previously verified images remain available. Only a separately authorized cleanup identity may remove eligible images using `clean` and its independent deletion approvals.
+
+## Serve and inspect separately
+
+Deploy `pulse-gce server` separately with the runtime account, worker scope, `owner`, and `image-project` matching preparation. Give it the existing worker-reachable HTTPS `guest-endpoint` and local `guest-bind`, and supply the matching `guest-cert` and `guest-key`. Configure the `collector`, trust, and either mTLS client credentials or the mutual-key reference. Default serving config is `~/.pulse/gce/provider.json`; its optional `runtime-dir` is an SDK base directory, not a journal. Bootstrap and preparation do not read certificates or connect to the collector.
+
+Work with the Logging owner to provide a restricted `serial-view` and, if needed, a separate `preemption-view`. Use full `projects/PROJECT/locations/LOCATION/buckets/BUCKET/views/VIEW` names and bind the runtime principal only to reviewed views that exclude unrelated logs at the source. Provider-side filtering is not a substitute for IAM isolation. Never grant project-wide log access as a workaround; do not go live if isolation cannot be demonstrated.
+
+`images` lists selected verified bases. `status`, `launches` and `logs` look up cloud inventory or diagnostics, not a local job journal. Before first live use, obtain separate authorization for a disposable environment and check both native architectures, exact image and disk identity, account scopes, signed proof, IAM denials and post-upgrade admission. An offline test run does not establish that the organization's IAM, network, quota or log isolation works in production.

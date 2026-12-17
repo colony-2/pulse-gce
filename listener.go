@@ -62,16 +62,13 @@ func (provider *Provider) subscribe(options api.ListenOptions, launches []listen
 		state := api.SourceUnavailable
 		if launch.tracked {
 			state = api.SourcePending
-			if provider.cloud == nil {
-				next[index] = token(provider.store.cursorScope(launch.id), launch.id, 1)
-			}
 			remaining++
 		} else {
 			finished[index] = true
 		}
 		for _, source := range listenerSources {
 			coverage := state
-			if provider.cloud != nil && source != api.LogSourceLaunch {
+			if source != api.LogSourceLaunch {
 				coverage = api.SourceUnavailable
 			}
 			sub.result.Coverage = append(sub.result.Coverage, api.SourceStatus{LaunchID: launch.id, Source: source, State: coverage})
@@ -120,7 +117,7 @@ func (provider *Provider) subscribe(options api.ListenOptions, launches []listen
 					if ctx.Err() != nil {
 						break
 					}
-					if provider.cloud != nil && errors.Is(err, api.ErrLaunchLogNotFound) {
+					if errors.Is(err, api.ErrLaunchLogNotFound) {
 						continue
 					}
 					state := api.SourceInterrupted

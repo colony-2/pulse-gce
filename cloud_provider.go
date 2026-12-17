@@ -224,7 +224,7 @@ func (provider *Provider) cloudSubmit(submission *cloudSubmission, launch api.La
 	}
 	var selected publishedImage
 	for _, image := range images {
-		if _, fits := chooseImage(Generation{Images: []VerifiedImage{image.ready}}, launch.Allocation); fits {
+		if imageFits(image.ready, launch.Allocation) {
 			selected = image
 			break
 		}

@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,11 +31,34 @@ type RESTCompute struct {
 }
 
 func NewADCCompute(ctx context.Context) (*RESTCompute, error) {
-	client, err := google.DefaultClient(ctx, cloudScope)
+	source, err := adcTokenSource(ctx)
 	if err != nil {
 		return nil, errors.New("application default credentials unavailable")
 	}
-	return &RESTCompute{client: computeClient(client), endpoint: computeEndpoint, logging: loggingEndpoint}, nil
+	return &RESTCompute{client: computeClient(oauth2.NewClient(ctx, source)), endpoint: computeEndpoint, logging: loggingEndpoint}, nil
+}
+
+func adcTokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	if os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			path := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return nil, err
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return nil, err
+				}
+				credentials, err := google.CredentialsFromJSON(ctx, data, cloudScope)
+				if err != nil {
+					return nil, err
+				}
+				return credentials.TokenSource, nil
+			}
+		}
+	}
+	return google.DefaultTokenSource(ctx, cloudScope)
 }
 
 func NewLoopbackCompute(client *http.Client, endpoint string) (*RESTCompute, error) {
@@ -195,19 +220,14 @@ func workerRequest(spec InstanceSpec) map[string]any {
 	attempt := spec.Attempt
 	scope := attempt.Scope
 	metadata := []metadataItem{
-		{"pulse-launch", attempt.LaunchID}, {"pulse-challenge", attempt.Challenge}, {"pulse-endpoint", spec.Endpoint},
+		{"pulse-launch", spec.Correlation}, {"pulse-challenge", attempt.Challenge}, {"pulse-endpoint", spec.Endpoint},
+		{"serial-port-logging-enable", "true"}, {"serial-port-enable", "FALSE"},
 		{"pulse-watchdog-seconds", strconv.FormatInt(max(1, int64(spec.MaxRun/time.Second)-120), 10)},
 	}
-	if spec.Correlation != "" {
-		metadata[0].Value = spec.Correlation
-		metadata = append(metadata, metadataItem{"serial-port-logging-enable", "true"})
-	}
 	body := instanceRequest(attempt.VM, attempt.Image.Profile, scope, attempt.Image.Image, true, attempt.Challenge, spec.MaxRun, metadata)
-	if spec.Correlation != "" {
-		labels := body["labels"].(map[string]string)
-		labels["pulse-scope"] = groupScope(scope, attempt.Owner)
-		labels["pulse-launch-key"] = spec.Correlation
-	}
+	labels := body["labels"].(map[string]string)
+	labels["pulse-scope"] = groupScope(scope, attempt.Owner)
+	labels["pulse-launch-key"] = spec.Correlation
 	return body
 }
 
@@ -251,8 +271,13 @@ type restMachine struct {
 		Source     string `json:"source"`
 	} `json:"disks"`
 	Metadata struct {
-		Items []metadataItem `json:"items"`
+		Fingerprint string         `json:"fingerprint"`
+		Items       []metadataItem `json:"items"`
 	} `json:"metadata"`
+	ServiceAccounts []struct {
+		Email  string   `json:"email"`
+		Scopes []string `json:"scopes"`
+	} `json:"serviceAccounts"`
 }
 
 type cloudHTTPError struct {
@@ -319,6 +344,10 @@ func (compute *RESTCompute) getMachine(ctx context.Context, scope Scope, name st
 }
 func (compute *RESTCompute) Instance(ctx context.Context, scope Scope, name string) (Machine, error) {
 	result, err := compute.getMachine(ctx, scope, name)
+	return compute.machine(result, scope, name), err
+}
+
+func (compute *RESTCompute) machine(result restMachine, scope Scope, name string) Machine {
 	machine := Machine{ID: result.ID, Challenge: result.Labels[attemptLabel], Status: result.Status, ObservedAt: time.Now()}
 	diskPath := zonal(scope, "disks", name)
 	bootCount := 0
@@ -337,7 +366,7 @@ func (compute *RESTCompute) Instance(ctx context.Context, scope Scope, name stri
 	if bootCount != 1 {
 		machine.BootDisk = ""
 	}
-	return machine, err
+	return machine
 }
 func (compute *RESTCompute) Disk(ctx context.Context, scope Scope, name string) (Disk, error) {
 	var result struct {
@@ -352,11 +381,6 @@ func (compute *RESTCompute) DeleteInstance(ctx context.Context, scope Scope, nam
 }
 func (compute *RESTCompute) DeleteDisk(ctx context.Context, scope Scope, name string) error {
 	return compute.request(ctx, http.MethodDelete, compute.endpoint+zonal(scope, "disks", name), nil, nil)
-}
-
-func (compute *RESTCompute) Preempted(ctx context.Context, attempt Attempt) (bool, error) {
-	found, _, err := compute.preemptedIn(ctx, attempt, "projects/"+attempt.Scope.Project)
-	return found, err
 }
 
 func (compute *RESTCompute) preemptedIn(ctx context.Context, attempt Attempt, view string) (bool, time.Time, error) {
@@ -388,7 +412,7 @@ func (compute *RESTCompute) preemptedIn(ctx context.Context, attempt Attempt, vi
 		for _, entry := range result.Entries {
 			labels := entry.Resource.Labels
 			if entry.LogName == "projects/"+project+"/logs/cloudaudit.googleapis.com%2Fsystem_event" && entry.ProtoPayload.MethodName == "compute.instances.preempted" && entry.Resource.Type == "gce_instance" && labels["project_id"] == project && labels["zone"] == attempt.Scope.Zone && labels["instance_id"] == attempt.InstanceID {
-				if strings.Count(view, "/") != 1 && (entry.Timestamp.IsZero() || entry.Timestamp.Before(attempt.CreatedAt)) {
+				if entry.Timestamp.IsZero() || entry.Timestamp.Before(attempt.CreatedAt) {
 					continue
 				}
 				return true, entry.Timestamp, nil

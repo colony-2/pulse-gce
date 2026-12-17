@@ -11,10 +11,7 @@ import (
 	"time"
 )
 
-func (builder *NativeBuilder) PublishCloud(ctx context.Context, resolver VersionResolver, selector string) ([]VerifiedImage, error) {
-	if builder.config.ImageProject == "" {
-		return nil, errors.New("no dedicated image project configured")
-	}
+func (builder *NativeBuilder) PublishCloud(ctx context.Context, resolver VersionResolver, selector string, refresh bool) ([]VerifiedImage, error) {
 	commit, err := resolver.Resolve(ctx, selector)
 	if err != nil {
 		return nil, err
@@ -24,6 +21,13 @@ func (builder *NativeBuilder) PublishCloud(ctx context.Context, resolver Version
 	}
 	ready := []VerifiedImage{}
 	var failures error
+	var selected []publishedImage
+	if !refresh {
+		selected, err = discoverImages(ctx, builder.compute, builder.config.ImageProject, groupScope(builder.config.Scope, builder.config.Owner))
+		if err != nil {
+			return nil, fmt.Errorf("read selected images: %w", err)
+		}
+	}
 	for _, profile := range Profiles() {
 		if ctx.Err() != nil {
 			return ready, errors.Join(failures, ctx.Err())
@@ -34,8 +38,24 @@ func (builder *NativeBuilder) PublishCloud(ctx context.Context, resolver Version
 			continue
 		}
 		input := BuildInput{Profile: profile, Ubuntu: base, Commit: commit, LockDigest: builder.LockDigest()}
+		binary, err := builder.buildC2J(ctx, input)
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("%s locked executable: %w", profile.Arch, err))
+			continue
+		}
+		input.BinaryDigest = binary.digest
 		input.Key = input.CacheKey()
-		image, err := builder.PrepareAndVerify(ctx, input)
+		if image, matched := selectedMatch(selected, input); matched {
+			current, err := builder.compute.cloudImage(ctx, image.ready.Image)
+			observed, eligible := published(current, builder.config.ImageProject, groupScope(builder.config.Scope, builder.config.Owner))
+			if err != nil || !eligible || !observed.same(image) {
+				failures = errors.Join(failures, fmt.Errorf("%s selected image identity or provenance changed", profile.Arch))
+				continue
+			}
+			ready = append(ready, image.ready)
+			continue
+		}
+		image, err := builder.prepareAndVerify(ctx, input, binary)
 		if err == nil {
 			floor := cloudProfile(profile)
 			if image.CPUMillis < floor.CPUMillis || image.MemoryBytes < floor.MemoryBytes || image.ScratchBytes < floor.ScratchBytes {
@@ -51,6 +71,15 @@ func (builder *NativeBuilder) PublishCloud(ctx context.Context, resolver Version
 		ready = append(ready, image)
 	}
 	return ready, failures
+}
+
+func selectedMatch(images []publishedImage, input BuildInput) (publishedImage, bool) {
+	for _, image := range images {
+		if image.ready.Arch == input.Profile.Arch {
+			return image, image.ready.BuildKey == input.Key && image.ready.Commit == input.Commit
+		}
+	}
+	return publishedImage{}, false
 }
 
 func (builder *NativeBuilder) createStagingImage(ctx context.Context, input BuildInput, build preparationResource) (ImageRef, preparationResource, error) {

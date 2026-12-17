@@ -19,6 +19,8 @@ var stableRelease = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
 type GitResolver struct {
 	Remote  string
+	Tool    string
+	GoTool  string
 	Timeout time.Duration
 }
 
@@ -30,6 +32,10 @@ func (resolver GitResolver) Resolve(ctx context.Context, selector string) (strin
 		return selector, nil
 	}
 	remote := resolver.Remote
+	git := resolver.Tool
+	if git == "" {
+		git = "git"
+	}
 	if remote == "" {
 		remote = C2JRemote
 	}
@@ -41,7 +47,7 @@ func (resolver GitResolver) Resolve(ctx context.Context, selector string) (strin
 	defer cancel()
 	if selector == "main" {
 		const ref = "refs/heads/main"
-		data, err := exec.CommandContext(ctx, "git", "ls-remote", "--exit-code", remote, ref).Output()
+		data, err := exec.CommandContext(ctx, git, "ls-remote", "--exit-code", remote, ref).Output()
 		if err != nil {
 			return "", errors.New("could not resolve c2j refs/heads/main")
 		}
@@ -60,7 +66,7 @@ func (resolver GitResolver) Resolve(ctx context.Context, selector string) (strin
 	if selector == "latest" {
 		args = []string{"ls-remote", "--exit-code", "--tags", remote, "v*"}
 	}
-	if data, err := exec.CommandContext(ctx, "git", args...).Output(); err == nil {
+	if data, err := exec.CommandContext(ctx, git, args...).Output(); err == nil {
 		tags := map[string]string{}
 		for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
 			fields := strings.Fields(line)
@@ -90,7 +96,11 @@ func (resolver GitResolver) Resolve(ctx context.Context, selector string) (strin
 		}
 	}
 	if selector != "latest" && remote == C2JRemote {
-		command := exec.CommandContext(ctx, "go", "mod", "download", "-json", "github.com/colony-2/c2j@"+selector)
+		compiler := resolver.GoTool
+		if compiler == "" {
+			compiler = "go"
+		}
+		command := exec.CommandContext(ctx, compiler, "mod", "download", "-json", "github.com/colony-2/c2j@"+selector)
 		command.Env = append(command.Environ(), "GOPROXY=direct", "GOWORK=off")
 		if data, err := command.Output(); err == nil {
 			var result struct{ Origin struct{ URL, Hash string } }
